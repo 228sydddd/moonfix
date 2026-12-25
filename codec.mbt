@@ -21,14 +21,8 @@ fn verify_envelope(
       codec_error(FramingLimit, 0, "message exceeds configured byte limit"),
     )
   }
-  let mut i = 0
-  while i < wire.length() {
-    if wire.code_unit_at(i).to_int() > 255 {
-      return Err(
-        codec_error(NonAscii, i, "wire code units must fit in one byte"),
-      )
-    }
-    i += 1
+  if check_frame_octets(wire) is Err(e) {
+    return Err(e)
   }
   let first = match read_field(wire, 0, wire.length()) {
     Ok(value) => value
@@ -82,6 +76,20 @@ fn verify_envelope(
 }
 
 ///|
+fn check_frame_octets(wire : String) -> Result[Unit, CodecError] {
+  let mut i = 0
+  while i < wire.length() {
+    if wire.code_unit_at(i).to_int() > 255 {
+      return Err(
+        codec_error(NonAscii, i, "wire code units must fit in one byte"),
+      )
+    }
+    i += 1
+  }
+  Ok(())
+}
+
+///|
 fn trailer_checksum(wire : String, end : Int32) -> Result[Int32, CodecError] {
   let checksum_start = end - 7
   if wire[checksum_start:checksum_start + 3] != "10=" ||
@@ -118,13 +126,17 @@ fn verify_trailer(
   wire : String,
   start : Int32,
   end : Int32,
+  blocks~ : Array[Int32]? = None,
 ) -> Result[Unit, CodecError] {
   let checksum_start = end - 7
   let supplied = match trailer_checksum(wire, end) {
     Ok(value) => value
     Err(error) => return Err(error)
   }
-  let sum = wire_sum(wire, start, checksum_start)
+  let sum = match blocks {
+    None => wire_sum(wire, start, checksum_start)
+    Some(table) => capture_sum(wire, start, checksum_start, table)
+  }
   if supplied != sum {
     return Err(
       codec_error(
@@ -318,6 +330,22 @@ fn read_field(
   limit : Int32,
   pending~ : (Int32, Int32)? = None,
 ) -> Result[(Field, Int32), CodecError] {
+  match read_field_span(wire, start, limit, pending~) {
+    Err(e) => Err(e)
+    Ok((tag, value_start, end)) =>
+      Ok(({ tag, value: wire[value_start:end].to_owned(), }, end + 1))
+  }
+}
+
+///|
+// Keep framing probes allocation-free even when a rejected header or a
+// field in a damaged frame is much larger than the decode budget.
+fn read_field_span(
+  wire : String,
+  start : Int32,
+  limit : Int32,
+  pending~ : (Int32, Int32)? = None,
+) -> Result[(Int32, Int32, Int32), CodecError] {
   if start >= limit {
     return Err(
       codec_error(
@@ -349,7 +377,7 @@ fn read_field(
   if equals == start {
     return Err(codec_error(InvalidTag, start, "field tag cannot be empty"))
   }
-  let tag = match parse_decimal(wire[start:equals].to_owned(), start) {
+  let tag = match parse_decimal(wire, start, from=start, until=equals) {
     Ok(value) => value
     Err(error) => return Err(error)
   }
@@ -418,30 +446,39 @@ fn read_field(
       }
     }
   }
-  Ok(({ tag, value: wire[equals + 1:end].to_owned(), }, end + 1))
+  Ok((tag, value_start, end))
 }
 
 ///|
-fn parse_decimal(value : String, offset : Int32) -> Result[Int32, CodecError] {
-  if value.length() == 0 {
+fn parse_decimal(
+  value : String,
+  offset : Int32,
+  from~ : Int32 = 0,
+  until~ : Int32 = value.length(),
+) -> Result[Int32, CodecError] {
+  if from == until {
     return Err(
       codec_error(InvalidBodyLength, offset, "expected decimal digits"),
     )
   }
   let mut number = 0
-  let mut i = 0
-  while i < value.length() {
+  let mut i = from
+  while i < until {
     let digit = value.code_unit_at(i).to_int() - 48
     if digit < 0 || digit > 9 {
       return Err(
-        codec_error(InvalidBodyLength, offset + i, "expected decimal digits"),
+        codec_error(
+          InvalidBodyLength,
+          offset + (i - from),
+          "expected decimal digits",
+        ),
       )
     }
     if number > (2_147_483_647 - digit) / 10 {
       return Err(
         codec_error(
           FramingLimit,
-          offset + i,
+          offset + (i - from),
           "decimal field exceeds safe limit",
         ),
       )

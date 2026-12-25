@@ -142,62 +142,112 @@ fn find_capture_start(
 }
 
 ///|
+// Loss of the initial 8= must not promote an embedded message into a
+// sequence baseline. Trust a pair in loose bytes only at a field boundary
+// and only if its declared length, Data tag and final separator all agree.
+fn aligned_data_span(wire : String, start : Int32) -> (Int32, Int32)? {
+  let limit = wire.length()
+  guard read_field_span(wire, start, limit) is Ok((tag, value, end)) else {
+    return None
+  }
+  guard data_tag_for(tag) is Some(data) else { return None }
+  guard parse_decimal(wire, value, from=value, until=end) is Ok(n) else {
+    return None
+  }
+  guard read_field_span(wire, end + 1, limit, pending=Some((data, n)))
+    is Ok((_, first, last)) else {
+    return None
+  }
+  Some((first, last))
+}
+
+///|
+fn next_capture_start(
+  wire : String,
+  start : Int32,
+  limits : ParseLimits,
+  blocks : Array[Int32],
+) -> Int32? {
+  let mut cursor = start
+  while cursor + 1 < wire.length() {
+    if wire[cursor] == '8' && wire[cursor + 1] == '=' {
+      return Some(cursor)
+    }
+    if (cursor == start || wire[cursor - 1] == '\u{1}') &&
+      wire[cursor] >= '1' &&
+      wire[cursor] <= '9' &&
+      aligned_data_span(wire, cursor) is Some((first, last)) {
+      if limits.max_message_bytes > 0 &&
+        crossing_frame(wire, first, last, limits, blocks) is Some(candidate) {
+        return Some(candidate)
+      }
+      cursor = last + 1
+    } else {
+      cursor += 1
+    }
+  }
+  None
+}
+
+///|
 // Never rescan a recognized Length/Data payload as a new message, even if
 // its last separator or trailer is missing. A broken header or Length leaves
 // no reliable boundary: resume the search after the last known payload.
-fn recovery_offset(wire : String, start : Int32, limits : ParseLimits) -> Int32 {
-  let limit = start +
-    Int32::min(wire.length() - start, limits.max_message_bytes)
-  // Every apparent start before the next SOH shares one header suffix.
-  // A non-ASCII byte or EOF invalidates them all. A cut, on the other
-  // hand, may merge a checksummed successor into the first header.
+fn recovery_offset(
+  wire : String,
+  start : Int32,
+  limits : ParseLimits,
+  blocks : Array[Int32],
+) -> Int32 {
+  // Decode limits reject records, but cannot establish a resync point.
+  // Look for field boundaries without copying unbounded values. Even a
+  // damaged first field can be followed by a recognizable Data pair.
+  let limit = wire.length()
   if limits.max_message_bytes <= 0 {
     return wire.length()
   }
   let mut sep = start + 2
   while sep < wire.length() && wire[sep] != '\u{1}' {
-    if wire.code_unit_at(sep).to_int() > 127 {
-      return sep + 1
-    }
     sep += 1
   }
   if sep == wire.length() {
     return sep
   }
-  if crossing_frame(wire, start + 2, sep, limits) is Some(candidate) {
+  if crossing_frame(wire, start + 2, sep, limits, blocks) is Some(candidate) {
     return candidate
   }
   let mut safe_offset = sep + 1
   let mut cursor = safe_offset
   let mut previous_tag = 8
   while cursor < limit {
-    let (field, next) = match read_field(wire, cursor, limit) {
+    let (tag, value_start, end) = match read_field_span(wire, cursor, limit) {
       Err(_) => break
       Ok(pair) => pair
     }
     // A cut can merge the next 8 into the previous value (141=8=FIX.4.4).
     // Do not walk across a second header and skip the next frame's Data.
-    if field.tag == 8 ||
-      (field.tag == 9 && previous_tag != 8) ||
-      (field.tag == 35 && previous_tag != 9) {
+    if tag == 8 ||
+      (tag == 9 && previous_tag != 8) ||
+      (tag == 35 && previous_tag != 9) {
       break
     }
-    if field.tag == 10 {
-      if next - cursor == 7 && all_digits(field.value, 0, 3) {
-        return next
+    if tag == 10 {
+      if end - value_start == 3 && all_digits(wire, value_start, end) {
+        return end + 1
       }
       break
     }
-    previous_tag = field.tag
-    cursor = next
-    if data_tag_for(field.tag) is Some(data) {
+    previous_tag = tag
+    cursor = end + 1
+    if data_tag_for(tag) is Some(data) {
       let header = data.to_string() + "="
       if header.length() > limit - cursor ||
         wire[cursor:cursor + header.length()].to_owned() != header {
         break
       }
-      let n = match parse_length(field.value) {
-        Some(value) if value > 0 => value
+      let n = match
+        parse_decimal(wire, value_start, from=value_start, until=end) {
+        Ok(value) if value > 0 => value
         _ => break
       }
       cursor += header.length()
@@ -210,7 +260,8 @@ fn recovery_offset(wire : String, start : Int32, limits : ParseLimits) -> Int32 
       // A truncated Data value can overlap the start of a real next frame.
       // Only a checksummed frame extending *outside* the declared payload
       // can override its length. A complete embedded frame is never evidence.
-      if crossing_frame(wire, cursor, payload_end, limits) is Some(candidate) {
+      if crossing_frame(wire, cursor, payload_end, limits, blocks)
+        is Some(candidate) {
         return candidate
       }
       safe_offset = payload_end
@@ -221,7 +272,7 @@ fn recovery_offset(wire : String, start : Int32, limits : ParseLimits) -> Int32 
       safe_offset = cursor
     }
   }
-  find_capture_start(wire, safe_offset).unwrap_or(wire.length())
+  next_capture_start(wire, safe_offset, limits, blocks).unwrap_or(wire.length())
 }
 
 ///|
@@ -234,6 +285,7 @@ fn crossing_frame(
   start : Int32,
   payload_end : Int32,
   limits : ParseLimits,
+  blocks : Array[Int32],
 ) -> Int32? {
   let limit = payload_end +
     Int32::min(wire.length() - payload_end, limits.max_message_bytes)
@@ -261,7 +313,7 @@ fn crossing_frame(
       continue
     }
     let end = match capture_end_from_length(wire, probe, limit) {
-      Ok(n) if n > payload_end => n
+      Ok((_, n)) if n > payload_end => n
       _ => continue
     }
     let left = Int32::max(first, end - limits.max_message_bytes)
@@ -277,7 +329,7 @@ fn crossing_frame(
     // recovery prefer an exact FIX.4.4 header over a prefix of garbage;
     // otherwise preserve the earliest checksummed ASCII BeginString.
     let mut fallback = None
-    let mut sum = wire_sum(wire, left, end - 7)
+    let mut sum = capture_sum(wire, left, end - 7, blocks)
     for pos in left..<right {
       if sum == expected && wire[pos] == '8' && wire[pos + 1] == '=' {
         if sep - pos == 9 && wire[pos + 2:sep].to_owned() == "FIX.4.4" {
@@ -297,21 +349,46 @@ fn crossing_frame(
 }
 
 ///|
-fn find_capture_message_end(
+// Damaged headers may claim the same long suffix many times. Cache the
+// running sum once per 512 octets, and scan at most two partial blocks per
+// overlapping range. Normal short records need no cache lookups or copies.
+fn capture_sum(
+  wire : String,
+  start : Int32,
+  end : Int32,
+  blocks : Array[Int32],
+) -> Int32 {
+  if end - start < 1024 {
+    return wire_sum(wire, start, end)
+  }
+  let left = (start + 511) / 512
+  let right = end / 512
+  while blocks.length() <= right {
+    let i = blocks.length() - 1
+    blocks.push((blocks[i] + wire_sum(wire, i * 512, (i + 1) * 512)) % 256)
+  }
+  let edges = wire_sum(wire, start, left * 512) +
+    wire_sum(wire, right * 512, end)
+  (edges + 256 + blocks[right] - blocks[left]) % 256
+}
+
+///|
+fn capture_envelope(
   wire : String,
   start : Int32,
   limits : ParseLimits,
-) -> Result[Int32, CodecError] {
+) -> Result[(Int32, Int32, Int32), CodecError] {
   if limits.max_message_bytes <= 0 {
     return Err(codec_error(FramingLimit, start, "invalid byte limit"))
   }
-  let limit = start +
-    Int32::min(wire.length() - start, limits.max_message_bytes)
-  let first = match read_field(wire, start, limit) {
+  // A checksummed envelope may cross the cap inside tag 8 or tag 9.
+  // Locate its trailer first; audit_capture enforces the cap before copying.
+  let limit = wire.length()
+  let first = match read_field_span(wire, start, limit) {
     Ok(field) => field
     Err(error) => return Err(error)
   }
-  if first.0.tag != 8 {
+  if first.0 != 8 {
     return Err(
       codec_error(
         InvalidField,
@@ -320,7 +397,10 @@ fn find_capture_message_end(
       ),
     )
   }
-  capture_end_from_length(wire, first.1, limit)
+  match capture_end_from_length(wire, first.2 + 1, limit) {
+    Err(e) => Err(e)
+    Ok((body_start, end)) => Ok((first.2, body_start, end))
+  }
 }
 
 ///|
@@ -328,12 +408,13 @@ fn capture_end_from_length(
   wire : String,
   length_start : Int32,
   limit : Int32,
-) -> Result[Int32, CodecError] {
-  let second = match read_field(wire, length_start, limit) {
+) -> Result[(Int32, Int32), CodecError] {
+  let (tag, value_start, end) = match
+    read_field_span(wire, length_start, limit) {
     Ok(field) => field
     Err(error) => return Err(error)
   }
-  if second.0.tag != 9 {
+  if tag != 9 {
     return Err(
       codec_error(
         InvalidField,
@@ -342,17 +423,19 @@ fn capture_end_from_length(
       ),
     )
   }
-  let body_length = match parse_decimal(second.0.value, length_start + 2) {
+  let body_start = end + 1
+  let body_length = match
+    parse_decimal(wire, value_start, from=value_start, until=end) {
     Ok(length) => length
     Err(error) => return Err(error)
   }
-  if body_length > wire.length() - second.1 - 7 {
+  if body_length > wire.length() - body_start - 7 {
     return Err(
-      codec_error(BodyLengthMismatch, second.1, "capture record is truncated"),
+      codec_error(BodyLengthMismatch, body_start, "capture record is truncated"),
     )
   }
-  let end = second.1 + body_length + 7
-  Ok(end)
+  let end = body_start + body_length + 7
+  Ok((body_start, end))
 }
 
 ///|
@@ -524,6 +607,7 @@ pub fn audit_capture(
   )
   let mut cursor = 0
   let mut consumed = 0
+  let blocks = [0]
   while cursor < wire.length() {
     while cursor < wire.length() &&
           (wire[cursor] == '\r' || wire[cursor] == '\n') {
@@ -532,7 +616,7 @@ pub fn audit_capture(
     if cursor == wire.length() {
       break
     }
-    match find_capture_start(wire, cursor) {
+    match next_capture_start(wire, cursor, limits, blocks) {
       None => {
         if cursor < wire.length() {
           findings.push(
@@ -565,11 +649,11 @@ pub fn audit_capture(
             ),
           )
         }
-        match find_capture_message_end(wire, start, limits) {
+        match capture_envelope(wire, start, limits) {
           Err(error) => {
             // A truncated frame may have consumed bytes of its successor.
             // Never attribute that failure to the recovered good frame.
-            cursor = recovery_offset(wire, start, limits)
+            cursor = recovery_offset(wire, start, limits, blocks)
             findings.push(
               capture_finding(
                 CaptureFramingError,
@@ -587,38 +671,35 @@ pub fn audit_capture(
               ),
             )
           }
-          Ok(end) => {
-            if end - start > limits.max_message_bytes {
-              findings.push(
-                capture_finding(
-                  CaptureFramingError,
-                  start,
-                  records.length(),
-                  None,
-                  None,
-                  "",
-                  "",
+          Ok((begin_end, body_start, end)) => {
+            // Validate in place before copying or scanning the body. A trusted
+            // envelope is indivisible even when it exceeds the decode limit.
+            let trailer = verify_trailer(wire, start, end, blocks=Some(blocks))
+            cursor = match trailer {
+              Ok(_) => end
+              Err(_) => recovery_offset(wire, start, limits, blocks)
+            }
+            let parsed = if end - start > limits.max_message_bytes {
+              Err(
+                codec_error(
+                  FramingLimit,
+                  0,
                   "message exceeds configured byte limit",
                 ),
               )
-              // No speculative scan of a Data field after a resource rejection.
-              cursor = match verify_trailer(wire, start, end) {
-                Ok(_) => end
-                Err(_) => recovery_offset(wire, start, limits)
-              }
-              continue
-            }
-            let frame = wire[start:end].to_owned()
-            // Even an invalid Data field may contain an entire valid FIX frame.
-            // Rescan only when the outer envelope itself cannot be trusted.
-            let parsed = match verify_envelope(frame, limits) {
-              Err(error) => {
-                cursor = recovery_offset(wire, start, limits)
-                Err(error)
-              }
-              Ok((begin, body_start)) => {
-                cursor = end
-                parse_body(frame, begin, body_start, limits)
+            } else if trailer is Err(error) {
+              Err({ ..error, offset: error.offset - start, })
+            } else {
+              let frame = wire[start:end].to_owned()
+              match check_frame_octets(frame) {
+                Err(e) => Err(e)
+                Ok(_) =>
+                  parse_body(
+                    frame,
+                    wire[start + 2:begin_end].to_owned(),
+                    body_start - start,
+                    limits,
+                  )
               }
             }
             match parsed {

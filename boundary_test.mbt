@@ -136,3 +136,53 @@ test "EOF inside Data does not expose a complete embedded frame" {
     is [{ sequence_number: Some(3), .. }],
   )
 }
+
+///|
+test "capture discards an oversized envelope even when the limit bisects its header" {
+  let inner = capture_test_message(99)
+  let next = capture_test_message(2)
+  let fields = [
+    @moonfix.Field::{ tag: 35, value: "D", },
+    { tag: 95, value: inner.length().to_string(), },
+    { tag: 96, value: inner, },
+  ]
+  let outer = @moonfix.encode_message(
+    @moonfix.message("A".repeat(inner.length()), fields),
+  ).unwrap()
+  for
+    n in [
+      inner.length(),
+      inner.length() + 2,
+      inner.length() + 4,
+      inner.length() + 6,
+      outer.length() - 1,
+    ] {
+    let audit = @moonfix.audit_capture(outer + next, limits={
+      max_message_bytes: n,
+      max_fields: 32,
+    })
+    assert_true(audit.records is [{ sequence_number: Some(2), .. }])
+    assert_eq(audit.records[0].byte_offset, outer.length())
+    assert_true(
+      audit.findings
+      is [{ code: @moonfix.CaptureFramingError, byte_offset: 0, .. }],
+    )
+  }
+}
+
+///|
+test "an invalid BeginString must not expose a complete frame in a known Data field" {
+  let inner = capture_test_message(99)
+  let outer = capture_test_message(1, extra=[
+    { tag: 95, value: inner.length().to_string(), },
+    { tag: 96, value: inner, },
+  ])
+  let damaged = "8=\u{ff}" + outer[3:].to_owned()
+  let audit = @moonfix.audit_capture(damaged + capture_test_message(2))
+  assert_true(audit.records is [{ sequence_number: Some(2), .. }])
+  assert_eq(audit.records[0].byte_offset, damaged.length())
+  assert_true(
+    audit.findings
+    is [{ code: @moonfix.CaptureFramingError, byte_offset: 2, .. }],
+  )
+}

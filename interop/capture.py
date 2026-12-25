@@ -55,6 +55,32 @@ def test(path):
     for damaged in [nested[:-4] + b'999\001', nested[:-5], nested[:-10], nested[:-14]]:
         rows = audit(damaged + good, 1)
         assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == [(1, len(damaged))]
+    # A capture may start mid-message, or the original header may be lost.
+    # Aligned, intact Length/Data pairs still delimit opaque octets.
+    fragments = bytearray()
+    expected = []
+    for length, tag in PAIRS:
+        pair = b'%d=%d\001%d=' % (length, len(inner), tag) + inner + b'\001'
+        for prefix in (b'', b'=FIX.4.4\0019=bad\00135=A\001', b'8=BAD\001X\001'):
+            fragments.extend(prefix + pair)
+            seq = len(expected) + 1
+            expected.append((seq, len(fragments)))
+            fragments.extend(frame(seq))
+    rows = audit(fragments, 1)
+    assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == expected
+    assert len(rows) > len(expected)
+    assert all(r['code'] == 'framing_error' for r in rows[len(expected):])
+    # Many invalid envelopes point to one shared checksum. Checking each
+    # complete suffix separately would make even a 210 KB capture stall.
+    k = 11000
+    stride = len(b'8=FIX.4.4\0019=000000\001')
+    damaged = b''.join(b'8=FIX.4.4\0019=%06d\001' % (stride * i)
+                       for i in reversed(range(k))) + b'10=999\001'
+    rows = audit(damaged + good, 1)
+    assert len(rows) == k + 1 and rows[0]['offset'] == len(damaged) and rows[0]['seq_num'] == 1
+    assert all(r['code'] == 'framing_error' for r in rows[1:])
+    assert [r['offset'] for r in rows[1:-1]] == list(range(0, stride * (k - 1), stride))
+    assert rows[-1]['offset'] == len(damaged) - 4
     # A damaged envelope can contain dense false starts. In the last case
     # the real next frame starts in the same ASCII run and extends beyond Data.
     for payload in [b'8=' * 131072, b'8=' * 4096 + b'\x019=12\x01bad',
@@ -84,6 +110,42 @@ def test(path):
     data = b''.join(direction(s, t, i + 1) for i, (s, t) in enumerate(ids))
     data += b''.join(direction(s, t, i + 2) for i, (s, t) in reversed(list(enumerate(ids))))
     assert len(audit(data, 0)) == 2 * len(ids)
+    # Decode limits can bisect either header field. The outer checksum still
+    # identifies the whole record, never promote a complete frame from Data.
+    body = nested.split(b'\x01', 2)[2][:-7]
+    for key, padding in [(b'FIX.4.4', b'0' * 1048576), (b'A' * 1048576, b''),
+                         (b'FIX.\xff.4', b'')]:
+        head = b'8=%s\x019=%s%d\x01' % (key, padding, len(body)) + body
+        rejected = head + b'10=%03d\x01' % (sum(head) % 256)
+        rows = audit(rejected + good, 1)
+        assert len(rows) == 2 and rows[0]['offset'] == len(rejected)
+        assert rows[0]['seq_num'] == 1 and rows[1]['code'] == 'framing_error'
+    # Escaped identifiers can expand the report beyond V8's single-string
+    # limit. Use a small sink to force drain/resume without writing gigabytes.
+    sender = b'\0' * 512
+    batch = b''.join(direction(sender, b'Z', 2 * i + 1) for i in range(256))
+    rows = audit(batch, 1)
+    assert len(rows) == 511 and all(r['sender'] == sender.decode() for r in rows)
+    assert [r['index'] for r in rows[:256]] == list(range(256))
+    assert [(r['index'], r['expected_seq'], r['actual_seq']) for r in rows[256:]] == [
+        (i, 2 * i, 2 * i + 1) for i in range(1, 256)]
+    sink = """
+        const stream = process.stdout, write = stream.write.bind(stream);
+        let blocked = false;
+        stream.write = text => {
+          if (blocked || text.length > 131072) throw Error('unbounded output');
+          blocked = true;
+          const ready = write(text);
+          if (ready) setImmediate(() => { blocked = false; stream.emit('drain'); });
+          else stream.once('drain', () => { blocked = false; });
+          return false;
+        };
+        require(process.argv[1]);
+    """
+    bounded = subprocess.run(['node', '-e', sink, CLI[1], '-'], input=batch,
+                             capture_output=True, timeout=30)
+    assert bounded.returncode == 1 and not bounded.stderr, bounded.stderr[:300]
+    assert bounded.stdout == invoke(1, '-', data=batch).stdout
     padded = frame(1).split(b'\001', 2)[2][:-7].replace(b'34=1\001', b'34=0001\001').replace(b'141=N', b'141=Y')
     prefix = b'8=FIX.4.4\0019=%d\001' % len(padded) + padded
     reset = prefix + b'10=%03d\001' % (sum(prefix) % 256)

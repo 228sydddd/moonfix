@@ -10,7 +10,17 @@ fn main {
     let path = args[0]
     let wire = read_capture(path)
     let audit = @moonfix.audit_capture(wire)
-    print_stdout(@moonfix.capture_audit_jsonl(audit))
+    // Serialize in the library's order, without constructing one enormous
+    // string. Escaping a large capture can exceed Node's string limit.
+    let count = audit.records.length()
+    print_rows(count + audit.findings.length(), i => {
+      let part = if i < count {
+        { ..audit, records: [audit.records[i]], findings: [], }
+      } else {
+        { ..audit, records: [], findings: [audit.findings[i - count]], }
+      }
+      @moonfix.capture_audit_jsonl(part)
+    })
     if audit.findings.length() > 0 {
       exit_process(1)
     }
@@ -48,8 +58,21 @@ extern "js" fn read_capture(path : String) -> String =
 
 ///|
 #cfg(target="js")
-extern "js" fn print_stdout(text : String) -> Unit =
-  #| (text) => process.stdout.write(text)
+extern "js" fn print_rows(count : Int32, row : (Int32) -> String) -> Unit =
+  #| (count, row) => {
+  #|   let i = 0;
+  #|   function pump() {
+  #|     while (i < count) {
+  #|       let chunk = "";
+  #|       while (i < count && chunk.length < 65536) chunk += row(i++);
+  #|       if (!process.stdout.write(chunk)) {
+  #|         if (i < count) process.stdout.once("drain", pump);
+  #|         return;
+  #|       }
+  #|     }
+  #|   }
+  #|   pump();
+  #| }
 
 ///|
 #cfg(target="js")
