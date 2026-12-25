@@ -170,6 +170,14 @@ fn parse_body(
       Some(data) =>
         match
           parse_decimal(parsed.0.value, parsed.1 - parsed.0.value.length() - 1) {
+          Err(e) if e.kind is InvalidBodyLength =>
+            return Err(
+              codec_error(
+                InvalidField,
+                e.offset,
+                "invalid Length for tag " + parsed.0.tag.to_string(),
+              ),
+            )
           Err(e) => return Err(e)
           Ok(n) => Some((data, n))
         }
@@ -225,19 +233,8 @@ pub fn encode_message(message : Message) -> Result[String, CodecError] {
         ),
       )
     }
-    if field.value.is_empty() || (pending is None && contains_soh(field.value)) {
-      return Err(
-        codec_error(
-          InvalidField,
-          i,
-          "fields cannot be empty; SOH requires a Data field",
-        ),
-      )
-    }
-    if !fits_octets(field.value) {
-      return Err(
-        codec_error(InvalidField, i, "field contains a non-octet code unit"),
-      )
+    if wire_value_error(field) is Some(detail) {
+      return Err(codec_error(InvalidField, i, detail))
     }
     builder.write_string(field.tag.to_string())
     builder.write_char('=')
@@ -500,4 +497,17 @@ fn fits_octets(value : String) -> Bool {
     }
   }
   true
+}
+
+///|
+// Shared by preflight validation and encoding of caller-constructed messages.
+fn wire_value_error(field : Field) -> String? {
+  if field.value.is_empty() ||
+    (length_tag_for(field.tag) is None && contains_soh(field.value)) {
+    Some("fields cannot be empty; SOH requires a Data field")
+  } else if !fits_octets(field.value) {
+    Some("field contains a non-octet code unit")
+  } else {
+    None
+  }
 }

@@ -522,10 +522,17 @@ pub fn audit_capture(
         }
         match find_capture_message_end(wire, start, limits) {
           Err(error) => {
+            // A truncated frame may have consumed bytes of its successor.
+            // Never attribute that failure to the recovered good frame.
+            cursor = recovery_offset(wire, start, limits)
             findings.push(
               capture_finding(
                 CaptureFramingError,
-                error.offset,
+                if error.offset >= cursor {
+                  start
+                } else {
+                  error.offset
+                },
                 records.length(),
                 None,
                 None,
@@ -534,7 +541,6 @@ pub fn audit_capture(
                 error.detail,
               ),
             )
-            cursor = recovery_offset(wire, start, limits)
           }
           Ok(end) => {
             if end - start > limits.max_message_bytes {

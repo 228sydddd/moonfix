@@ -272,3 +272,33 @@ test "binary Logon through codec and inbound session" {
   assert_eq(accepted.state.next_outbound_seq, 2)
   assert_eq(msg.fields[8].octets().unwrap(), b"A\x01B")
 }
+
+///|
+test "invalid Data length is a field error, not BodyLength" {
+  for
+    suffix in [
+      "95=X\u{1}96=B\u{1}", "354=X\u{1}355=B\u{1}", "93=X\u{1}89=B\u{1}",
+    ] {
+    let wire = frame("35=A\u{1}" + suffix)
+    guard @moonfix.parse_message(wire) is Err(e) else { fail("invalid length") }
+    assert_true(e.kind is @moonfix.InvalidField)
+    assert_true(wire[e.offset] == 'X')
+  }
+  assert_true(
+    @moonfix.parse_message("8=FIX.4.4\u{1}9=X\u{1}35=A\u{1}10=123\u{1}")
+    is Err({ kind: @moonfix.InvalidBodyLength, .. }),
+  )
+}
+
+///|
+test "capture errors stay in the damaged prefix before a recovered message" {
+  let good = frame("35=0\u{1}49=S\u{1}56=T\u{1}34=1\u{1}")
+  let bad = "8=FIX.4.4\u{1}9="
+  let report = @moonfix.audit_capture(bad + good)
+  assert_eq(report.records.length(), 1)
+  assert_eq(report.records[0].byte_offset, bad.length())
+  assert_false(report.findings.is_empty())
+  assert_true(
+    report.findings.all(f => f.byte_offset >= 0 && f.byte_offset < bad.length()),
+  )
+}

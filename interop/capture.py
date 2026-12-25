@@ -65,12 +65,17 @@ def test(path):
     record = frame(1, b'95=32\00196=' + b'AbC$' * 8 + b'\001')
     data = bytearray()
     expected = []
+    damaged_ranges = []
     for cut in range(1, len(record)):
+        damaged_ranges.append((len(data), len(data) + cut))
         data.extend(record[:cut])
         expected.append((len(data), cut))
         data.extend(frame(cut) + b'\r\n')
     rows = audit(data, 1)
     assert [(r['offset'], r['seq_num']) for r in rows if r['type'] == 'message'] == expected
+    offsets = [r['offset'] for r in rows if r['type'] == 'finding']
+    assert all(any(a <= n < b for a, b in damaged_ranges) for n in offsets)
+    assert all(any(a <= n < b for n in offsets) for a, b in damaged_ranges)
     print('Recovered every truncated prefix:', len(expected))
     rows = audit(good + frame(3) + frame(2) + frame(0), 1)
     assert [r['code'] for r in rows[4:]] == ['sequence_gap', 'out_of_order_sequence', 'missing_sequence']

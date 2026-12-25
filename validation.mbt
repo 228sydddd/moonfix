@@ -66,6 +66,34 @@ fn number_of_tag(fields : Array[Field], tag : Int32) -> Int32 {
 }
 
 ///|
+// Omitting metadata must not disable the codec's standard Length/Data rules.
+fn effective_length(field : FieldDefinition) -> Int32? {
+  match length_tag_for(field.tag) {
+    Some(length) => Some(length)
+    None => field.length_tag
+  }
+}
+
+///|
+fn group_allows_pair(
+  group : GroupDefinition,
+  length : Int32,
+  data : Int32,
+) -> Bool {
+  if group.count_tag == length || group.count_tag == data {
+    return false
+  }
+  for i, tag in group.member_tags {
+    if tag == data && (i == 0 || group.member_tags[i - 1] != length) {
+      return false
+    }
+    if tag == length &&
+      (i + 1 == group.member_tags.length() || group.member_tags[i + 1] != data) {
+      return false
+    }
+  }
+  true
+}
 
 ///|
 /// Check the dictionary's internal references and uniqueness constraints.
@@ -102,7 +130,37 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
         ),
       )
     }
-    match field.length_tag {
+    if field.length_tag is Some(length) {
+      let standard = length_tag_for(field.tag)
+      let partner = data_tag_for(length)
+      if (standard is Some(_) && standard != Some(length)) ||
+        (partner is Some(_) && partner != Some(field.tag)) ||
+        data_tag_for(field.tag) is Some(_) ||
+        length_tag_for(length) is Some(_) ||
+        field.tag == 35 ||
+        length == 35 {
+        issues.push(
+          validation_issue(
+            InvalidDictionary,
+            field.tag,
+            -1,
+            "a pair cannot reassign a standard Length, Data or MsgType tag",
+          ),
+        )
+      }
+    }
+    if data_tag_for(field.tag) is Some(data) &&
+      find_field_definition(dictionary, data) is None {
+      issues.push(
+        validation_issue(
+          InvalidDictionary,
+          field.tag,
+          -1,
+          "a standard Length needs its Data definition",
+        ),
+      )
+    }
+    match effective_length(field) {
       None => ()
       Some(length_tag) => {
         if length_tag == field.tag {
@@ -116,9 +174,9 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
           )
         }
         match find_field_definition(dictionary, length_tag) {
-          Some(length_field) if length_field.kind is IntegerValue =>
+          Some(length_field) if length_field.kind is IntegerValue => {
             if length_field.repeatable != field.repeatable ||
-              length_field.length_tag is Some(_) {
+              effective_length(length_field) is Some(_) {
               issues.push(
                 validation_issue(
                   InvalidDictionary,
@@ -128,6 +186,36 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
                 ),
               )
             }
+            // Match lengths numerically: a permitted "003" represents three octets.
+            if !length_field.allowed_values.is_empty() {
+              let sizes : Map[Int32, Bool] = Map([])
+              for value in length_field.allowed_values {
+                if parse_length(value) is Some(size) && size > 0 {
+                  sizes[size] = true
+                } else {
+                  issues.push(
+                    validation_issue(
+                      InvalidDictionary,
+                      length_tag,
+                      -1,
+                      "Length enum values must be positive byte counts",
+                    ),
+                  )
+                }
+              }
+              if !field.allowed_values.is_empty() &&
+                !field.allowed_values.any(v => sizes.contains(v.length())) {
+                issues.push(
+                  validation_issue(
+                    InvalidDictionary,
+                    field.tag,
+                    -1,
+                    "Length and Data enums have no compatible pair",
+                  ),
+                )
+              }
+            }
+          }
           Some(_) =>
             issues.push(
               validation_issue(
@@ -148,7 +236,7 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
             )
         }
         for j in (i + 1)..<dictionary.fields.length() {
-          if dictionary.fields[j].length_tag == Some(length_tag) {
+          if effective_length(dictionary.fields[j]) == Some(length_tag) {
             issues.push(
               validation_issue(
                 InvalidDictionary,
@@ -174,6 +262,17 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
       }
     }
     for j, value in field.allowed_values {
+      if wire_value_error({ tag: field.tag, value, }) is Some(_) ||
+        !value_matches(field.kind, value) {
+        issues.push(
+          validation_issue(
+            InvalidDictionary,
+            field.tag,
+            -1,
+            "enum value cannot satisfy the field type or wire format",
+          ),
+        )
+      }
       for k in (j + 1)..<field.allowed_values.length() {
         if field.allowed_values[k] == value {
           issues.push(
@@ -189,6 +288,50 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
     }
   }
   for i, definition in dictionary.messages {
+    if !contains_int(definition.allowed_tags, 35) ||
+      definition.groups.any(g => g.count_tag == 35 || group_has_tag(g, 35)) {
+      issues.push(
+        validation_issue(
+          InvalidDictionary,
+          35,
+          -1,
+          "MsgType must be allowed outside groups",
+        ),
+      )
+    }
+    if find_field_definition(dictionary, 35) is Some(mt) {
+      if wire_value_error({ tag: 35, value: definition.msg_type, }) is Some(_) ||
+        !value_matches(mt.kind, definition.msg_type) ||
+        (
+          !mt.allowed_values.is_empty() &&
+          !contains_string(mt.allowed_values, definition.msg_type)
+        ) {
+        issues.push(
+          validation_issue(
+            InvalidDictionary,
+            35,
+            -1,
+            "message type conflicts with the MsgType field",
+          ),
+        )
+      }
+    }
+    for field in dictionary.fields {
+      if effective_length(field) is Some(length) {
+        if contains_int(definition.allowed_tags, length) !=
+          contains_int(definition.allowed_tags, field.tag) ||
+          definition.groups.any(g => !group_allows_pair(g, length, field.tag)) {
+          issues.push(
+            validation_issue(
+              InvalidDictionary,
+              field.tag,
+              -1,
+              "Length and Data must be allowed together and adjacent in the same scope",
+            ),
+          )
+        }
+      }
+    }
     if definition.msg_type.length() == 0 || definition.name.length() == 0 {
       issues.push(
         validation_issue(
@@ -209,6 +352,22 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
             "message types must be unique",
           ),
         )
+      }
+    }
+    for tags in [definition.required_tags, definition.allowed_tags] {
+      let seen : Map[Int32, Bool] = Map([])
+      for tag in tags {
+        if seen.contains(tag) {
+          issues.push(
+            validation_issue(
+              InvalidDictionary,
+              tag,
+              -1,
+              "tags must be unique within a required or allowed list",
+            ),
+          )
+        }
+        seen[tag] = true
       }
     }
     for tag in definition.required_tags {
@@ -234,6 +393,16 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
       }
     }
     for tag in definition.allowed_tags {
+      if tag == 8 || tag == 9 || tag == 10 {
+        issues.push(
+          validation_issue(
+            InvalidDictionary,
+            tag,
+            -1,
+            "framing tags cannot be body fields",
+          ),
+        )
+      }
       if find_field_definition(dictionary, tag) is None {
         issues.push(
           validation_issue(
@@ -389,7 +558,7 @@ fn is_integer(value : String) -> Bool {
   if value.length() == 0 {
     return false
   }
-  let start = if value[0] == '-' || value[0] == '+' { 1 } else { 0 }
+  let start = if value[0] == '-' { 1 } else { 0 }
   all_digits(value, start, value.length())
 }
 
@@ -398,7 +567,7 @@ fn is_decimal(value : String) -> Bool {
   if value.length() == 0 {
     return false
   }
-  let start = if value[0] == '-' || value[0] == '+' { 1 } else { 0 }
+  let start = if value[0] == '-' { 1 } else { 0 }
   if start >= value.length() {
     return false
   }
@@ -416,7 +585,8 @@ fn is_decimal(value : String) -> Bool {
       }
     }
   }
-  dot != start && dot != value.length() - 1
+  // A leading or trailing point is valid if there is at least one digit.
+  dot < 0 || value.length() - start > 1
 }
 
 ///|
@@ -513,10 +683,20 @@ pub fn validate_message(
   message : Message,
 ) -> ValidationReport {
   let issues = validate_dictionary(dictionary)
+  if message.begin_string.is_empty() ||
+    contains_soh(message.begin_string) ||
+    contains_non_ascii(message.begin_string) {
+    issues.push(validation_issue(InvalidValue, 8, -1, "invalid BeginString"))
+  }
   let mut msg_type = ""
   let mut msg_type_count = 0
   for i, field in message.fields {
     if field.tag == 35 {
+      if i != 0 && msg_type_count == 0 {
+        issues.push(
+          validation_issue(InvalidValue, 35, i, "MsgType must be first"),
+        )
+      }
       if msg_type_count == 0 {
         msg_type = field.value
       }
@@ -564,8 +744,9 @@ pub fn validate_message(
               "field value cannot be empty",
             ),
           )
-        } else if field.value.length() > 0 &&
-          !value_matches(field_def.kind, field.value) {
+        } else if wire_value_error(field) is Some(detail) {
+          issues.push(validation_issue(InvalidValue, field.tag, i, detail))
+        } else if !value_matches(field_def.kind, field.value) {
           issues.push(
             validation_issue(
               InvalidValue,
@@ -597,7 +778,7 @@ pub fn validate_message(
           )
         }
         // Match occurrences, not the first tag anywhere in the message.
-        if field_def.length_tag is Some(length_tag) {
+        if effective_length(field_def) is Some(length_tag) {
           if i == 0 ||
             message.fields[i - 1].tag != length_tag ||
             parse_length(message.fields[i - 1].value) !=
@@ -614,7 +795,7 @@ pub fn validate_message(
           }
         }
         for data in dictionary.fields {
-          if data.length_tag == Some(field.tag) &&
+          if effective_length(data) == Some(field.tag) &&
             (
               i + 1 >= message.fields.length() ||
               message.fields[i + 1].tag != data.tag
