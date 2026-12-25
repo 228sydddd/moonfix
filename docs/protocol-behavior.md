@@ -4,7 +4,7 @@
 
 ## 消息 framing
 
-`parse_bytes` 对单帧 `Bytes` 解码，`encode_bytes` 返回原始字节。`parse_message`、`encode_message` 和 `audit_capture` 保留字符串入口：U+0000 至 U+00FF 各表示一个字节，不做 UTF-8 转码。`Field::octets` 取回字节。BeginString 使用 ASCII；业务字符集由调用方解释。`35` 必须在正文首位且唯一。普通字段非空，不能包含 SOH；标准 Data 必须紧跟对应 Length，精确取完声明的字节再检查 SOH。Length 必须为正。没有可选数据时应省略整对字段；长度为 1、值为 NUL（`00`）是合法数据，与长度为 0 不同。详见[字段表](data-fields.md)。
+`parse_bytes` 对单帧 `Bytes` 解码，`encode_bytes` 返回原始字节。`parse_message`、`encode_message` 和 `audit_capture` 保留字符串入口：U+0000 至 U+00FF 各表示一个字节，不做 UTF-8 转码。`Field::octets` 取回字节。BeginString 使用 ASCII；业务字符集由调用方解释。`35` 必须在正文首位且唯一。普通字段非空，不能包含 SOH；标准 Data 必须紧跟对应 Length，精确取完声明的字节再检查 SOH。Length 必须为正。核对字节数后，编码器保留调用方填写的合法 Length 原值（如 `003`），以便按原字符串匹配枚举；`data_fields` 新建的长度不补零。没有可选数据时应省略整对字段；长度为 1、值为 NUL（`00`）是合法数据，与长度为 0 不同。详见[字段表](data-fields.md)。
 
 `8/9/10` 由编码器生成，9 为 9 的结束符之后至 10 之前的字节数，10 为该字段前全部字节求和模 256 的三位十进制。手填长度不符、保留标签、非法标签或非字节码元会被拒绝。解码偏移按字节从 0 计，编码字段错误以字段下标定位。解码默认上限为每帧 1 MiB、正文 16,384 个字段；可用 `ParseLimits` 调整，不是编码大小承诺。
 

@@ -259,7 +259,8 @@ pub fn encode_message(message : Message) -> Result[String, CodecError] {
             ),
           )
         }
-        builder.write_string(actual.to_string())
+        // Keep the validated spelling: a dictionary may require e.g. "003".
+        builder.write_string(field.value)
         pending = Some(field.tag)
       }
       None => {

@@ -651,3 +651,22 @@ test "a Length enum must admit at least one width of the Data type" {
     assert_true(@moonfix.validate_dictionary(d).is_empty())
   }
 }
+
+///|
+test "preserve validated zero-padded Length enums across the wire" {
+  let d = data_dictionary()
+  d.fields[1] = { ..d.fields[1], allowed_values: ["003"], }
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "D", },
+    { tag: 95, value: "003", },
+    { tag: 96, value: "A\u{1}B", },
+  ])
+  assert_true(@moonfix.validate_message(d, m).valid)
+  let wire = @moonfix.encode_bytes(m).unwrap()
+  let parsed = @moonfix.parse_bytes(wire).unwrap()
+  assert_eq(parsed.fields[1].value, "003")
+  assert_true(@moonfix.validate_message(d, parsed).valid)
+  assert_eq(@moonfix.encode_bytes(parsed).unwrap(), wire)
+  m.fields[1] = { tag: 95, value: "002", }
+  assert_true(@moonfix.encode_bytes(m) is Err(_))
+}
