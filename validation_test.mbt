@@ -581,3 +581,73 @@ test "message lists cannot produce duplicate missing-field diagnostics" {
     assert_false(@moonfix.validate_dictionary(d).is_empty())
   }
 }
+
+///|
+test "group count enum must permit a realizable count for this message" {
+  let d = data_dictionary()
+  d.fields.push({ ..d.fields[1], tag: 453, required: true, })
+  let group : @moonfix.GroupDefinition = {
+    count_tag: 453,
+    delimiter_tag: 95,
+    member_tags: [95, 96],
+    max_entries: 2,
+  }
+  d.messages[0] = {
+    ..d.messages[0],
+    allowed_tags: [35, 453, 95, 96],
+    groups: [group],
+  }
+  for bad in [["0", "-1", "3"], ["2147483648"], ["2"]] {
+    d.fields[3] = { ..d.fields[3], allowed_values: bad, }
+    assert_true(
+      @moonfix.validate_dictionary(d).any(i => {
+        i.code is @moonfix.InvalidDictionary && i.tag == 453
+      }),
+    )
+  }
+  // Both entries can now contain their mandatory delimiter pair.
+  for i in 1..<3 {
+    d.fields[i] = { ..d.fields[i], repeatable: true, }
+  }
+  d.fields[3] = { ..d.fields[3], allowed_values: ["002", "3"], }
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "D", },
+    { tag: 453, value: "002", },
+    { tag: 95, value: "1", },
+    { tag: 96, value: "A", },
+    { tag: 95, value: "1", },
+    { tag: 96, value: "B", },
+  ])
+  assert_true(@moonfix.validate_message(d, m).valid)
+  // A shared count field must have a permitted count in each message.
+  d.messages.push({
+    ..d.messages[0],
+    msg_type: "E",
+    groups: [{ ..group, max_entries: 1, }],
+  })
+  d.fields[0] = { ..d.fields[0], allowed_values: ["D", "E"], }
+  assert_false(@moonfix.validate_dictionary(d).is_empty())
+  d.fields[3] = { ..d.fields[3], allowed_values: ["1", "002", "3"], }
+  assert_true(@moonfix.validate_dictionary(d).is_empty())
+}
+
+///|
+test "a Length enum must admit at least one width of the Data type" {
+  let d = data_dictionary()
+  for
+    kind in [
+      @moonfix.CharacterValue,
+      @moonfix.BooleanValue,
+      @moonfix.UtcTimestampValue,
+    ] {
+    d.fields[2] = { ..d.fields[2], kind, }
+    d.fields[1] = { ..d.fields[1], allowed_values: ["2", "18", "31"], }
+    assert_true(
+      @moonfix.validate_dictionary(d).any(i => {
+        i.code is @moonfix.InvalidDictionary && i.tag == 96
+      }),
+    )
+    d.fields[1] = { ..d.fields[1], allowed_values: ["001", "17", "19"], }
+    assert_true(@moonfix.validate_dictionary(d).is_empty())
+  }
+}

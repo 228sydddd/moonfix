@@ -96,6 +96,44 @@ fn group_allows_pair(
 }
 
 ///|
+// Widths refer to octets, not to Unicode characters.
+fn kind_accepts_width(kind : ValueKind, size : Int32) -> Bool {
+  match kind {
+    BooleanValue | CharacterValue => size == 1
+    UtcTimestampValue => size == 17 || (size >= 19 && size <= 30)
+    TextValue | DecimalValue | IntegerValue => size > 0
+  }
+}
+
+///|
+// The same count field may have different bounds in different messages.
+fn group_has_allowed_count(
+  dictionary : Dictionary,
+  definition : MessageDefinition,
+  group : GroupDefinition,
+  values : Array[String],
+) -> Bool {
+  if values.is_empty() {
+    return true
+  }
+  let mut limit = group.max_entries
+  for tag in group.member_tags {
+    if find_field_definition(dictionary, tag) is Some(item_def) &&
+      !item_def.repeatable &&
+      (
+        tag == group.delimiter_tag ||
+        item_def.required ||
+        contains_int(definition.required_tags, tag)
+      ) {
+      // A mandatory singleton cannot occur once in each of multiple entries.
+      limit = 1
+      break
+    }
+  }
+  values.any(value => parse_length(value) is Some(n) && n > 0 && n <= limit)
+}
+
+///|
 /// Check the dictionary's internal references and uniqueness constraints.
 pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
   let issues : Array[ValidationIssue] = []
@@ -191,7 +229,9 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
               let sizes : Map[Int32, Bool] = Map([])
               for value in length_field.allowed_values {
                 if parse_length(value) is Some(size) && size > 0 {
-                  sizes[size] = true
+                  if kind_accepts_width(field.kind, size) {
+                    sizes[size] = true
+                  }
                 } else {
                   issues.push(
                     validation_issue(
@@ -203,14 +243,17 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
                   )
                 }
               }
-              if !field.allowed_values.is_empty() &&
-                !field.allowed_values.any(v => sizes.contains(v.length())) {
+              if sizes.is_empty() ||
+                (
+                  !field.allowed_values.is_empty() &&
+                  !field.allowed_values.any(v => sizes.contains(v.length()))
+                ) {
                 issues.push(
                   validation_issue(
                     InvalidDictionary,
                     field.tag,
                     -1,
-                    "Length and Data enums have no compatible pair",
+                    "Length enum has no width compatible with the Data type and values",
                   ),
                 )
               }
@@ -460,7 +503,22 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
         )
       }
       match find_field_definition(dictionary, group.count_tag) {
-        Some(field) if field.kind is IntegerValue => ()
+        Some(field) if field.kind is IntegerValue =>
+          if !group_has_allowed_count(
+              dictionary,
+              definition,
+              group,
+              field.allowed_values,
+            ) {
+            issues.push(
+              validation_issue(
+                InvalidDictionary,
+                group.count_tag,
+                -1,
+                "group count enum permits no realizable entry count",
+              ),
+            )
+          }
         Some(_) | None =>
           issues.push(
             validation_issue(
@@ -606,7 +664,7 @@ fn is_leap_year(year : Int32) -> Bool {
 ///|
 /// Validate FIX UTCTimestamp lexical form YYYYMMDD-HH:MM:SS[.sss...].
 fn is_utc_timestamp(value : String) -> Bool {
-  if value.length() < 17 || value.length() > 30 {
+  if !kind_accepts_width(UtcTimestampValue, value.length()) {
     return false
   }
   if value[8] != '-' || value[11] != ':' || value[14] != ':' {
