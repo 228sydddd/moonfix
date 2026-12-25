@@ -1,0 +1,96 @@
+# MoonFIX 0.1.1：二进制字段与互操作验证
+
+相对 0.1.0，新增 `parse_bytes`、`encode_bytes`、`data_fields` 和 `Field::octets`。修复 SOH 截断、文件与标准输入转码、字典只查首个长度、可选组和多条目组误判、序号上溢以及错误帧内嵌报文误计。编解码器也更严格：空普通值、前导零标签、缺失或重复的 MsgType、不相邻或长度不符的 Data 都会报错。
+
+## 复现
+
+在仓库根目录使用 MoonBit `moonc 1.0.0-rc3+59b6157b9`（匹配的 core）、Node.js、Python 3.8+、curl 与 JDK 17。以下是 POSIX 命令；正常退出码均为 0。
+
+```sh
+for t in wasm wasm-gc js; do
+  moon check --target "$t" --deny-warn
+  moon test --target "$t" --deny-warn
+  moon build --target "$t" --deny-warn
+done
+python3 interop/capture.py
+python3 interop/verify.py
+```
+
+`data_test.mbt` 中的 Logon 两组对照只改变 96 的三个负载字节；后面仍有 `141=N`。`41 42 43` 和 `41 01 42` 的 BodyLength 都是 81，CheckSum 分别是 `041` 和 `231`。二者分别做固定向量解码和编码比对。`interop/capture.py` 由 Python 独立生成 9/10，给 CLI 输入含伪帧、NUL、多个 SOH 和高位字节的连续帧；95/96 横跨 64 KiB 读取边界。比较文件与标准输入的完整输出，断言偏移、长度、序号及异常退出码。
+
+## FIX 4.4 字段覆盖
+
+以 QuickFIX v1.15.1 和 QuickFIX/J 2.3.2 的 FIX44 字段类型交叉核对。9 和 383 是长度类型但不引出 Data。每行的“三目标”表示在 wasm、wasm-gc、js 分别用 00 至 FF 共 256 字节检查配对、负载、后继字段及编码；“CLI”是上述两种输入方式。此表验证 wire 格式，**不**表示每种 Data 都可以出现在同一业务消息里。
+
+| Length/Data | Data 字段 | 三目标 | CLI |
+|---|---|---|---|
+| 90/91 | SecureData | 通过 | 通过 |
+| 93/89 | Signature | 通过 | 通过 |
+| 95/96 | RawData | 通过 | 通过 |
+| 212/213 | XmlData | 通过 | 通过 |
+| 348/349 | EncodedIssuer | 通过 | 通过 |
+| 350/351 | EncodedSecurityDesc | 通过 | 通过 |
+| 352/353 | EncodedListExecInst | 通过 | 通过 |
+| 354/355 | EncodedText | 通过 | 通过 |
+| 356/357 | EncodedSubject | 通过 | 通过 |
+| 358/359 | EncodedHeadline | 通过 | 通过 |
+| 360/361 | EncodedAllocText | 通过 | 通过 |
+| 362/363 | EncodedUnderlyingIssuer | 通过 | 通过 |
+| 364/365 | EncodedUnderlyingSecurityDesc | 通过 | 通过 |
+| 445/446 | EncodedListStatusText | 通过 | 通过 |
+| 618/619 | EncodedLegIssuer | 通过 | 通过 |
+| 621/622 | EncodedLegSecurityDesc | 通过 | 通过 |
+
+## 双向样本
+
+`interop/QuickFixProbe.java` 使用 QuickFIX/J 创建 Logon (A) 和 Logout (5)。`interop/exchange.mbt.in` 作为独立 JS 程序读取原始字节，核对 Data、序号和 Logon 的 141，把 34 从 6 改为 7 后重新编码。Python 独立复算 9 和 10，Java 重新解析、执行字典验证、比对类型、序号、长度、负载及后续标志。样本由脚本在临时目录生成并清理。测试的是 QuickFIX **Java 实现**，不代表运行过 C++ 引擎，也不是对所有业务报文或会话的一致性认证。
+
+| 消息 | Data 十六进制 | 帧字节数 | 9 | 10 输入 → 输出 | 双向 |
+|---|---|---:|---:|---|---|
+| Logon | 41 01 42 00 01 80 FF 3D 01 | 109 | 87 | 182 → 183 | 通过 |
+| Logout | 41 01 42 00 01 C3 A9 3D 01 | 111 | 89 | 085 → 086 | 通过 |
+
+## 第三方来源、许可与分发
+
+- [FIX Trading Community FIX 4.4](https://www.fixtrading.org/standards/fix-4-4/) 为协议参考；字段编号、名称用于识别协议。未附标准正文、官方字典或供应商数据。标准及资料的权利仍归原权利人，不适用本项目许可证。
+- [QuickFIX v1.15.1](https://github.com/quickfix/quickfix/blob/v1.15.1/spec/FIX44.xml) 仅用于核对字段。[QuickFIX/J 2.3.2](https://github.com/quickfix-j/quickfixj/tree/QFJ_RELEASE_2_3_2) 的 core 与 messages-fix44 仅在测试时使用；两项目各自适用 QuickFIX Software License 1.0。若另行再分发，须按相应版本条款保留版权、条件、免责声明、必要致谢，遵守命名及背书限制。测试还使用 [SLF4J API 1.7.36](https://www.slf4j.org/license.html)（MIT，分发须保留版权与许可）。`verify.py` 从 Maven Central 临时取得三个 JAR 并校验固定 SHA-256；也可指定本地 `QF_JARS` 目录。源码包不含 JAR、上游代码、XML、上游夹具或其生成表。
+- [MoonBit core](https://github.com/moonbitlang/core) 使用 Apache-2.0 及组件 NOTICE；[Node.js](https://github.com/nodejs/node/blob/main/LICENSE) 主体是 MIT，内含组件另有条款。构建、运行与测试工具由使用者提供，不嵌入本源码包。若另发编译产物或工具，需按实际包含的代码附上对应许可证、版权与 NOTICE 等声明。
+- MoonFIX 自有实现、测试和示例使用 [Apache-2.0](../LICENSE)。AI 辅助开发、测试和文档；`moon info` 从项目代码生成公共接口。没有复制 MoonSBE 源码。
+
+## 本次测试日志摘录
+
+```text
+moon test --target wasm --deny-warn
+Total tests: 65, passed: 65, failed: 0.
+moon test --target wasm-gc --deny-warn
+Total tests: 65, passed: 65, failed: 0.
+moon test --target js --deny-warn
+Total tests: 65, passed: 65, failed: 0.
+python3 interop/capture.py
+90/91 file+stdin OK offset,length,seq (0, 397, 1)
+93/89 file+stdin OK offset,length,seq (399, 397, 2)
+95/96 file+stdin OK offset,length,seq (798, 65937, 3)
+212/213 file+stdin OK offset,length,seq (66737, 399, 4)
+348/349 file+stdin OK offset,length,seq (67138, 399, 5)
+350/351 file+stdin OK offset,length,seq (67539, 399, 6)
+352/353 file+stdin OK offset,length,seq (67940, 399, 7)
+354/355 file+stdin OK offset,length,seq (68341, 399, 8)
+356/357 file+stdin OK offset,length,seq (68742, 399, 9)
+358/359 file+stdin OK offset,length,seq (69143, 400, 10)
+360/361 file+stdin OK offset,length,seq (69545, 400, 11)
+362/363 file+stdin OK offset,length,seq (69947, 400, 12)
+364/365 file+stdin OK offset,length,seq (70349, 400, 13)
+445/446 file+stdin OK offset,length,seq (70751, 400, 14)
+618/619 file+stdin OK offset,length,seq (71153, 400, 15)
+621/622 file+stdin OK offset,length,seq (71555, 400, 16)
+OK: nested frame, truncation, length overflow, checksum, gap, order, zero/max seq, empty, usage, 64 MiB+1
+python3 interop/verify.py
+MoonFIX read QuickFIX/J tag=96 seq=6
+MoonFIX read QuickFIX/J tag=355 seq=6
+96 in bytes: 109 BodyLength: 87 CheckSum: 182
+96 out bytes: 109 BodyLength: 87 CheckSum: 183
+355 in bytes: 111 BodyLength: 89 CheckSum: 085
+355 out bytes: 111 BodyLength: 89 CheckSum: 086
+QuickFIX/J validated MoonFIX output: A tag=96 seq=7
+QuickFIX/J validated MoonFIX output: 5 tag=355 seq=7
+```

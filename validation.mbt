@@ -66,14 +66,6 @@ fn number_of_tag(fields : Array[Field], tag : Int32) -> Int32 {
 }
 
 ///|
-fn field_value(message : Message, tag : Int32) -> String? {
-  for field in message.fields {
-    if field.tag == tag {
-      return Some(field.value)
-    }
-  }
-  None
-}
 
 ///|
 /// Check the dictionary's internal references and uniqueness constraints.
@@ -125,13 +117,14 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
         }
         match find_field_definition(dictionary, length_tag) {
           Some(length_field) if length_field.kind is IntegerValue =>
-            if length_field.repeatable || length_field.length_tag is Some(_) {
+            if length_field.repeatable != field.repeatable ||
+              length_field.length_tag is Some(_) {
               issues.push(
                 validation_issue(
                   InvalidDictionary,
                   length_tag,
                   -1,
-                  "a length tag must be a nonrepeatable integer field",
+                  "length and data must agree on repeatability and not form a chain",
                 ),
               )
             }
@@ -502,18 +495,10 @@ fn value_matches(kind : ValueKind, value : String) -> Bool {
 
 ///|
 fn parse_length(value : String) -> Int32? {
-  if !all_digits(value, 0, value.length()) {
-    return None
+  match parse_decimal(value, 0) {
+    Ok(n) => Some(n)
+    Err(_) => None
   }
-  let mut number = 0
-  for i in 0..<value.length() {
-    let digit = value.code_unit_at(i).to_int() - 48
-    if number > 2_000_000 {
-      return None
-    }
-    number = number * 10 + digit
-  }
-  Some(number)
 }
 
 ///|
@@ -604,40 +589,37 @@ pub fn validate_message(
             ),
           )
         }
+        // Match occurrences, not the first tag anywhere in the message.
         if field_def.length_tag is Some(length_tag) {
-          match field_value(message, length_tag) {
-            None =>
-              issues.push(
-                validation_issue(
-                  InvalidLengthPair,
-                  length_tag,
-                  i,
-                  "paired length field is missing",
-                ),
-              )
-            Some(length_text) =>
-              match parse_length(length_text) {
-                None =>
-                  issues.push(
-                    validation_issue(
-                      InvalidLengthPair,
-                      length_tag,
-                      i,
-                      "paired length must be a nonnegative integer",
-                    ),
-                  )
-                Some(length) =>
-                  if length != field.value.length() {
-                    issues.push(
-                      validation_issue(
-                        InvalidLengthPair,
-                        field.tag,
-                        i,
-                        "paired length differs from value length",
-                      ),
-                    )
-                  }
-              }
+          if i == 0 ||
+            message.fields[i - 1].tag != length_tag ||
+            parse_length(message.fields[i - 1].value) !=
+            Some(field.value.length()) ||
+            !fits_octets(field.value) {
+            issues.push(
+              validation_issue(
+                InvalidLengthPair,
+                field.tag,
+                i,
+                "Data needs an adjacent Length equal to its octet count",
+              ),
+            )
+          }
+        }
+        for data in dictionary.fields {
+          if data.length_tag == Some(field.tag) &&
+            (
+              i + 1 >= message.fields.length() ||
+              message.fields[i + 1].tag != data.tag
+            ) {
+            issues.push(
+              validation_issue(
+                InvalidLengthPair,
+                field.tag,
+                i,
+                "Length must be followed by its Data field",
+              ),
+            )
           }
         }
       }
@@ -671,20 +653,30 @@ pub fn validate_message(
           )
         }
       }
+      for field in dictionary.fields {
+        if field.required &&
+          contains_int(definition.allowed_tags, field.tag) &&
+          !contains_int(definition.required_tags, field.tag) &&
+          number_of_tag(message.fields, field.tag) == 0 {
+          issues.push(
+            validation_issue(
+              MissingRequiredField,
+              field.tag,
+              -1,
+              "required field is missing",
+            ),
+          )
+        }
+      }
       for group in definition.groups {
+        if !message.fields.any(f => {
+            f.tag == group.count_tag || group_has_tag(group, f.tag)
+          }) {
+          continue
+        }
+        // parse_group already checks both the count tag's uniqueness and its value.
         match parse_group(message, group) {
-          Ok(parsed) =>
-            if parsed.entries.length() !=
-              number_of_tag(message.fields, group.count_tag) {
-              issues.push(
-                validation_issue(
-                  InvalidGroup,
-                  group.count_tag,
-                  parsed.count_tag_index,
-                  "group count tag must occur once",
-                ),
-              )
-            }
+          Ok(_) => ()
           Err(error) =>
             issues.push(
               validation_issue(

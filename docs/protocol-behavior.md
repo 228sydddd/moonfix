@@ -4,9 +4,9 @@
 
 ## 消息 framing
 
-`parse_message` 读取 SOH 分隔的 ASCII TagValue 消息，保留字段顺序与重复 tag。解析器验证 BeginString、BodyLength、结尾 CheckSum 形式和校验值，并受 ParseLimits 的消息字节数和字段数限制。错误带稳定分类与偏移量。
+`parse_bytes` 对单帧 `Bytes` 解码，`encode_bytes` 返回原始字节。`parse_message`、`encode_message` 和 `audit_capture` 保留字符串入口：U+0000 至 U+00FF 各表示一个字节，不做 UTF-8 转码。`Field::octets` 取回字节。BeginString 使用 ASCII；业务字符集由调用方解释。`35` 必须在正文首位且唯一。普通字段非空，不能包含 SOH；标准 Data 必须紧跟对应 Length，精确取完声明的字节再检查 SOH。编解码层可保留零字节的成对值，业务规则由字典约束。详见[字段表](data-fields.md)。
 
-`encode_message` 根据消息内容生成 BodyLength 和三位 CheckSum。字段值含 SOH、非 ASCII 内容、保留 framing tag 或超过限制时返回结构化错误。Length/Data 负载中嵌入 SOH 的二进制语义不在支持范围内。
+`8/9/10` 由编码器生成，9 为 9 的结束符之后至 10 之前的字节数，10 为该字段前全部字节求和模 256 的三位十进制。手填长度不符、保留标签、非法标签或非字节码元会被拒绝。解码偏移按字节从 0 计，编码字段错误以字段下标定位。解码默认上限为每帧 1 MiB、正文 16,384 个字段；可用 `ParseLimits` 调整，不是编码大小承诺。
 
 ## 字典与重复组
 
@@ -20,10 +20,12 @@ apply_inbound 是确定性状态转换：输入旧 SessionState 与一条消息�
 
 ## Capture 审计与 CLI
 
-`audit_capture` 从文本 capture 中恢复消息边界；允许消息间 CR/LF，遇损坏数据尝试向后重同步，并报告 framing 错误及可识别的序号缺口、重复和乱序。仅当 `35=A`、`141=Y` 且 `34=1` 同时成立时，capture 审计才把该 Logon 识别为方向性序号基线重置；消息记录在 JSONL 中以 `reset_seq_num` 标记。JSONL 的每行是 message 或 finding 对象。
+`audit_capture` 从字节串 capture 中恢复消息边界；允许消息间 CR/LF，遇损坏数据尝试向后重同步，并报告 framing 错误及可识别的序号缺口、重复和乱序。仅当 `35=A`、`141=Y` 且 `34=1` 同时成立时，capture 审计才把该 Logon 识别为方向性序号基线重置；消息记录在 JSONL 中以 `reset_seq_num` 标记。JSONL 的每行是 message 或 finding 对象。
 
-Node.js CLI 读取一个文件，最大 64 MiB；无 finding 返回 0，有审计 finding 返回 1，用法错误返回 2。文件访问失败由 Node.js 报告。CLI 只处理文本 capture，不是网络客户端。
+外层长度与校验和正确而内部字段非法时，跳过该帧，避免把负载内的有效帧当成下一条记录；外层损坏时只能尝试重同步。
+
+Node.js CLI 读取一个文件或用 `-` 读取标准输入，最大 64 MiB；无 finding 返回 0，有审计 finding 返回 1，用法错误返回 2。文件访问失败由 Node.js 报告。按 64 KiB 分块保留字节，读完后在内存中审计；不是网络客户端。
 
 ## 验证边界
 
-测试由本项目构造的消息和边界样例组成，覆盖三个 MoonBit target（wasm、wasm-gc、js）。当前未运行 QuickFIX 自动差分，也未通过 FIX Trading Community 一致性认证；不能据此推断完整 FIX 4.4 互操作性。
+测试由本项目构造的消息和边界样例组成，覆盖三个 MoonBit target（wasm、wasm-gc、js）。QuickFIX/J 2.3.2 双向样例覆盖 Logon 和 Logout，未通过 FIX Trading Community 一致性认证；不能据此推断完整 FIX 4.4 互操作性。

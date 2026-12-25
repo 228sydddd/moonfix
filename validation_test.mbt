@@ -280,3 +280,62 @@ test "dictionary validates Length Data references and ownership" {
   )
   assert_eq(@moonfix.validate_dictionary(base).length(), 0)
 }
+
+///|
+test "a dictionary cannot accept a length without its data" {
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "D", },
+    { tag: 11, value: "c", },
+    { tag: 38, value: "12", },
+    { tag: 54, value: "1", },
+    { tag: 95, value: "3", },
+  ])
+  assert_true(
+    @moonfix.validate_message(order_dictionary(), m).issues.any(i => {
+      i.code is @moonfix.InvalidLengthPair
+    }),
+  )
+}
+
+///|
+test "length must be immediately before its data" {
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "D", },
+    { tag: 11, value: "c", },
+    { tag: 38, value: "12", },
+    { tag: 95, value: "3", },
+    { tag: 54, value: "1", },
+    { tag: 96, value: "abc", },
+  ])
+  assert_true(
+    @moonfix.validate_message(order_dictionary(), m).issues.any(i => {
+      i.code is @moonfix.InvalidLengthPair
+    }),
+  )
+}
+
+///|
+test "repeated pairs use each adjacent length, including binary data" {
+  let dict = order_dictionary()
+  for i in [4, 5] {
+    dict.fields[i] = { ..dict.fields[i], repeatable: true, }
+  }
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "D", },
+    { tag: 11, value: "c", },
+    { tag: 38, value: "12", },
+    { tag: 54, value: "1", },
+    { tag: 95, value: "1", },
+    { tag: 96, value: "X", },
+    { tag: 95, value: "3", },
+    { tag: 96, value: "a\u{1}b", },
+  ])
+  let decoded = @moonfix.parse_bytes(@moonfix.encode_bytes(m).unwrap()).unwrap()
+  assert_eq(@moonfix.validate_message(dict, decoded).issues.length(), 0)
+  decoded.fields[6] = { tag: 95, value: "1", }
+  assert_true(
+    @moonfix.validate_message(dict, decoded).issues.any(i => {
+      i.code is @moonfix.InvalidLengthPair
+    }),
+  )
+}

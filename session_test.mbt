@@ -543,3 +543,16 @@ test "session replay headers require a valid OrigSendingTime only with PossDupFl
     }
   }
 }
+
+///|
+test "large sequence numbers do not wrap or hit a framing limit" {
+  let s = @moonfix.new_session_state("FIX.4.4", 50000001, 1).unwrap()
+  let t = @moonfix.apply_inbound(s, logon_message("50000001")).unwrap()
+  assert_eq(t.state.next_inbound_seq, 50000002)
+}
+
+///|
+test "refuse sequence exhaustion rather than emitting negative numbers" {
+  let s = @moonfix.new_session_state("FIX.4.4", 1, 2147483647).unwrap()
+  assert_true(@moonfix.apply_inbound(s, logon_message("1")) is Err(_))
+}

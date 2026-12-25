@@ -91,9 +91,11 @@ pub fn start_test_request(
       ),
     )
   }
-  let (request, next_outbound) = make_send_action(state, "1", [
-    { tag: 112, value: request_id, },
-  ])
+  let (request, next_outbound) = match
+    make_send_action(state, "1", [{ tag: 112, value: request_id, }]) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
   let next = with_sequences(
     state,
     state.next_inbound_seq,
@@ -129,7 +131,10 @@ pub fn send_heartbeat(
         session_error(InvalidSessionField, 112, "TestReqID cannot be empty"),
       )
   }
-  let (action, next_outbound) = make_send_action(state, "0", extra)
+  let (action, next_outbound) = match make_send_action(state, "0", extra) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
   let next = with_sequences(
     state,
     state.next_inbound_seq,
@@ -166,10 +171,14 @@ pub fn send_resend_request(
       ),
     )
   }
-  let (action, next_outbound) = make_send_action(state, "2", [
-    { tag: 7, value: begin_sequence.to_string(), },
-    { tag: 16, value: end_sequence.to_string(), },
-  ])
+  let (action, next_outbound) = match
+    make_send_action(state, "2", [
+      { tag: 7, value: begin_sequence.to_string(), },
+      { tag: 16, value: end_sequence.to_string(), },
+    ]) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
   let next = with_sequences(
     state,
     state.next_inbound_seq,
@@ -201,7 +210,10 @@ pub fn send_logout(
         session_error(InvalidSessionField, 58, "Logout Text cannot be empty"),
       )
   }
-  let (action, next_outbound) = make_send_action(state, "5", extra)
+  let (action, next_outbound) = match make_send_action(state, "5", extra) {
+    Ok(pair) => pair
+    Err(e) => return Err(e)
+  }
   let next = with_sequences(
     state,
     state.next_inbound_seq,
@@ -269,7 +281,12 @@ fn outgoing(
   state : SessionState,
   msg_type : String,
   extra : Array[Field],
-) -> (Message, Int32) {
+) -> Result[(Message, Int32), SessionError] {
+  if state.next_outbound_seq <= 0 || state.next_outbound_seq == 2_147_483_647 {
+    return Err(
+      session_error(InvalidSessionField, 34, "outbound sequence exhausted"),
+    )
+  }
   let fields : Array[Field] = [
     { tag: 35, value: msg_type, },
     { tag: 34, value: state.next_outbound_seq.to_string(), },
@@ -277,7 +294,7 @@ fn outgoing(
   for field in extra {
     fields.push(field)
   }
-  (message(state.begin_string, fields), state.next_outbound_seq + 1)
+  Ok((message(state.begin_string, fields), state.next_outbound_seq + 1))
 }
 
 ///|
@@ -285,9 +302,11 @@ fn make_send_action(
   state : SessionState,
   msg_type : String,
   extra : Array[Field],
-) -> (SessionAction, Int32) {
-  let (response, next) = outgoing(state, msg_type, extra)
-  (SendMessage(response), next)
+) -> Result[(SessionAction, Int32), SessionError] {
+  match outgoing(state, msg_type, extra) {
+    Ok((response, next)) => Ok((SendMessage(response), next))
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -517,10 +536,14 @@ pub fn apply_inbound(
     )
   }
   if !reset_logon && seq > state.next_inbound_seq {
-    let (request, next_outbound) = outgoing(state, "2", [
-      { tag: 7, value: state.next_inbound_seq.to_string(), },
-      { tag: 16, value: (seq - 1).to_string(), },
-    ])
+    let (request, next_outbound) = match
+      outgoing(state, "2", [
+        { tag: 7, value: state.next_inbound_seq.to_string(), },
+        { tag: 16, value: (seq - 1).to_string(), },
+      ]) {
+      Ok(pair) => pair
+      Err(e) => return Err(e)
+    }
     let next = with_sequences(
       state,
       state.next_inbound_seq,
@@ -538,6 +561,11 @@ pub fn apply_inbound(
         35,
         "Logon must establish the session before other messages",
       ),
+    )
+  }
+  if seq == 2_147_483_647 {
+    return Err(
+      session_error(InvalidSessionField, 34, "inbound sequence exhausted"),
     )
   }
   let next_inbound = if reset_logon { 2 } else { seq + 1 }
@@ -617,7 +645,10 @@ pub fn apply_inbound(
       if reset_logon {
         reply_fields.push({ tag: 141, value: "Y", })
       }
-      let (reply, next_outbound) = outgoing(base, "A", reply_fields)
+      let (reply, next_outbound) = match outgoing(base, "A", reply_fields) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
       let next = with_sequences(
         base,
         next_inbound,
@@ -666,9 +697,11 @@ pub fn apply_inbound(
         state.heartbeat_seconds,
         state.pending_test_request,
       )
-      let (reply, next_outbound) = make_send_action(base, "0", [
-        { tag: 112, value: request_id, },
-      ])
+      let (reply, next_outbound) = match
+        make_send_action(base, "0", [{ tag: 112, value: request_id, }]) {
+        Ok(pair) => pair
+        Err(e) => return Err(e)
+      }
       let next = with_sequences(
         base,
         next_inbound,
@@ -754,7 +787,10 @@ pub fn apply_inbound(
       )
       let response_needed = state.status is Active
       if response_needed {
-        let (reply, next_outbound) = make_send_action(base, "5", [])
+        let (reply, next_outbound) = match make_send_action(base, "5", []) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
+        }
         let next = with_sequences(
           base,
           next_inbound,

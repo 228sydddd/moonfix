@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "228sydddd/moonfix"
 
 // Values
@@ -8,13 +8,19 @@ pub fn audit_capture(String, limits? : ParseLimits) -> CaptureAudit
 
 pub fn capture_audit_jsonl(CaptureAudit) -> String
 
+pub fn data_fields(Int32, Bytes) -> Result[Array[Field], CodecError]
+
 pub fn default_parse_limits() -> ParseLimits
+
+pub fn encode_bytes(Message) -> Result[Bytes, CodecError]
 
 pub fn encode_message(Message) -> Result[String, CodecError]
 
 pub fn message(String, Array[Field]) -> Message
 
 pub fn new_session_state(String, Int32, Int32) -> Result[SessionState, SessionError]
+
+pub fn parse_bytes(Bytes, limits? : ParseLimits) -> Result[Message, CodecError]
 
 pub fn parse_group(Message, GroupDefinition) -> Result[GroupParse, CodecError]
 
@@ -107,6 +113,7 @@ pub(all) struct Field {
   tag : Int32
   value : String
 }
+pub fn Field::octets(Self) -> Result[Bytes, CodecError]
 
 pub(all) struct FieldDefinition {
   tag : Int32

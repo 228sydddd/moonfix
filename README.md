@@ -8,13 +8,13 @@ MoonFIX is a MoonBit library and offline capture auditor for the classic FIX 4.4
 
 - Gateway and client developers parse inbound frames into ordered fields and encode outbound messages with calculated framing fields.
 - Integration QA engineers feed messages into the pure session reducer to inspect supported Logon, heartbeat, sequence-gap, resend, and GapFill behavior without a counterparty connection.
-- Operations and tooling authors audit saved text captures and consume stable JSONL messages and findings in scripts. Findings produce exit status 1.
+- Operations and tooling authors audit raw captures and consume stable JSONL messages and findings in scripts. Findings produce exit status 1.
 
 These workflows are derived from established FIX integration practices; they are not claims of user interviews or production-trading validation.
 
 ## Implemented scope
 
-- Ordered TagValue parsing and encoding with ASCII, field-count, size, `BodyLength`, terminator, and checksum checks.
+- Ordered TagValue parsing and encoding with octet, field-count, size, `BodyLength`, terminator, and checksum checks.
 - Caller-supplied dictionary validation for message types, required/repeated tags, enumerations, value types, and Length/Data pairing.
 - Flat repeating-group parsing with delimiter, order, and entry-limit checks.
 - Pure state transitions for the implemented Logon/Logout, heartbeat/TestRequest, sequence-gap, ResendRequest, and SequenceReset branches. Logon requires `EncryptMethod=0`; `ResetSeqNumFlag=Y` resets both sequence directions. GapFill and Reset have distinct sequence handling.
@@ -23,47 +23,55 @@ These workflows are derived from established FIX integration practices; they are
 
 ## Boundaries
 
-MoonFIX does not implement sockets/TLS, venue connectivity, order execution, FIXT or FIX 5.x, a complete Orchestra compiler, distributed dictionaries, nested repeating groups, full timers/session lifecycle, or binary SBE. The parser handles text fields and does not support SOH embedded in binary Length/Data payloads. The CLI reads one file up to 64 MiB. Callers supply business dictionaries; none are bundled. QuickFIX automated differential tests and full FIX 4.4 certification have not been run. Do not use this implementation in an unvalidated live trading path. See [protocol behavior](docs/protocol-behavior.md) for observable details.
+MoonFIX does not implement sockets/TLS, venue connectivity, order execution, FIXT or FIX 5.x, a complete Orchestra compiler, distributed dictionaries, nested repeating groups, full timers/session lifecycle, or binary SBE. All 16 FIX 4.4 Length/Data pairs support embedded SOH. File and stdin inputs are limited to 64 MiB each. Callers supply business dictionaries; none are bundled. Two sample exchanges with QuickFIX/J are not full FIX 4.4 certification. Do not use this implementation in an unvalidated live trading path. See [protocol behavior](docs/protocol-behavior.md) for observable details.
 
 ## Install
 
 ```sh
-moon add 228sydddd/moonfix@0.1.0
+moon add 228sydddd/moonfix@0.1.1
 ```
 
 The library is checked on `wasm`, `wasm-gc`, and `js`. The file CLI requires Node.js and the MoonBit JavaScript target. The library has no external MoonBit runtime dependency.
 
 ## Library example
 
-```moonbit
-let decoded = match @moonfix.parse_message(wire) {
-  Ok(message) => message
-  Err(error) => abort("invalid FIX frame: " + error.detail)
+In an empty directory, create `moon.mod` containing `name = "demo/check"`, then run the `moon add` above. Create `moon.pkg` and `main.mbt` as follows:
+
+`moon.pkg`
+
+```text
+import {
+  "228sydddd/moonfix",
 }
-let normalized = match @moonfix.encode_message(decoded) {
-  Ok(encoded) => encoded
-  Err(error) => abort("cannot encode message: " + error.detail)
+
+pkgtype(kind: "executable")
+```
+
+`main.mbt`
+
+```moonbit
+fn main {
+  let pair = @moonfix.data_fields(96, b"A\x01B").unwrap()
+  let logon = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "A" }, { tag: 49, value: "SENDER" },
+    { tag: 56, value: "TARGET" }, { tag: 34, value: "1" },
+    { tag: 52, value: "20261212-09:30:00" },
+    { tag: 98, value: "0" }, { tag: 108, value: "30" },
+    pair[0], pair[1], { tag: 141, value: "N" },
+  ])
+  let wire = @moonfix.encode_bytes(logon).unwrap()
+  let decoded = @moonfix.parse_bytes(wire).unwrap()
+  guard decoded.fields[8].octets().unwrap() == b"A\x01B" else { abort("Data") }
+  guard decoded.fields[9].tag == 141 else { abort("next field") }
+  let state = @moonfix.new_session_state("FIX.4.4", 1, 1).unwrap()
+  let next = @moonfix.apply_inbound(state, decoded).unwrap().state
+  println("141=" + decoded.fields[9].value + "; next=" + next.next_inbound_seq.to_string())
 }
 ```
 
-The caller constructs `Dictionary` and `MessageDefinition` values for its peer. The session reducer returns a new state and ordered actions; it does not perform network I/O:
+Run `moon run . --target js` and expect `141=N; next=2`. The example unwraps known fixtures only. For untrusted input, handle `Err` and inspect `offset` and `detail`. `data_fields` derives the length from bytes; the encoder rejects inconsistent manual lengths.
 
-```moonbit
-let transition = match @moonfix.apply_inbound(state, decoded) {
-  Ok(value) => value
-  Err(error) => abort("session transition rejected: " + error.detail)
-}
-let next_state = transition.state
-```
-
-Active sessions can also produce sequence-managed protocol traffic:
-
-```moonbit
-let heartbeat = @moonfix.send_heartbeat(next_state, test_request_id=Some("probe-1"))
-let resend = @moonfix.send_resend_request(next_state, 4, 0)
-```
-
-Exported signatures are in [`pkg.generated.mbti`](pkg.generated.mbti).
+Use a peer-specific `Dictionary` with `validate_message`. `apply_inbound` returns new state and ordered actions without I/O. For `send_heartbeat` and `send_resend_request`, carry the returned state forward. [API](pkg.generated.mbti) · [0.1.1: field matrix, test log and licensing](docs/data-fields.md)
 
 ## Capture CLI
 
@@ -71,21 +79,26 @@ From the project root:
 
 ```sh
 moon run cmd/main --target js -- examples/heartbeat.fix
+# POSIX shell (binary pipe)
 cat examples/heartbeat.fix | moon run cmd/main --target js -- -
 ```
 
-Each output line is a `message` or `finding` JSON object suitable for tools such as `jq`. Input is a text capture with SOH-delimited messages and optional CR/LF between messages, not a space-delimited dump. Node.js `node:fs` provides file access. Other targets can use the library API but are not supported by this file CLI.
+Each output line is a `message` or `finding` JSON object suitable for tools such as `jq`. Input is a raw byte capture with SOH-delimited messages and optional CR/LF between messages, not a space-delimited dump. Node.js `node:fs` provides file access. Other targets can use the library API but are not supported by this file CLI.
 
 ## Verify
 
 ```sh
-moon fmt
 moon info
+moon fmt --check
 moon check --target wasm
 moon check --target wasm-gc
 moon check --target js
+moon test --target wasm
 moon test --target wasm-gc
+moon test --target js
+moon build --target wasm
 moon build --target wasm-gc
+moon build --target js
 moon check cmd/main --target js --deny-warn
 moon build cmd/main --target js
 moon run cmd/main --target js -- examples/heartbeat.fix
@@ -95,8 +108,8 @@ Tests cover framing boundaries, checksum failures, dictionary errors, repeating 
 
 ## References and license
 
-FIX Trading Community FIX 4.4 materials inform TagValue, field, and session behavior. QuickFIX is a behavioral reference concept, not a code dependency. This repository does not redistribute the standard text, third-party dictionaries, upstream source, or upstream fixtures.
+FIX Trading Community FIX 4.4 materials inform TagValue, field, and session behavior. QuickFIX/J is an external interoperability test dependency, not a runtime dependency. This repository does not redistribute the standard text, third-party dictionaries, upstream source, or upstream fixtures.
 
-MoonSBE is adjacent but targets FIX SBE XML schemas and binary codecs/code generation. MoonFIX targets classic FIX 4.4 TagValue, caller-owned dictionaries, session processing, and text captures. MoonFIX does not implement SBE and does not use or copy MoonSBE source or fixtures. See the [bounded duplication review](docs/competition/duplicate-check.md).
+MoonSBE is adjacent but targets FIX SBE XML schemas and binary codecs/code generation. MoonFIX targets classic FIX 4.4 TagValue, caller-owned dictionaries, session processing, and binary-safe captures. MoonFIX does not implement SBE and does not use or copy MoonSBE source or fixtures. See the [bounded duplication review](docs/competition/duplicate-check.md).
 
 Apache-2.0; see [LICENSE](LICENSE). AI tools assisted with implementation, tests, and documentation. Contributors should review protocol behavior, edge cases, and reference compliance.

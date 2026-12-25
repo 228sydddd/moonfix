@@ -51,6 +51,7 @@ priv struct CaptureSequenceState {
   begin_string : String
   sender : String
   target : String
+  exhausted : Bool
   next_expected : Int32?
 }
 
@@ -80,11 +81,11 @@ fn capture_unique_field(message : Message, tag : Int32) -> String? {
 
 ///|
 fn capture_integer(message : Message, tag : Int32) -> Int32? {
-  match capture_field(message, tag) {
+  match capture_unique_field(message, tag) {
     None => None
     Some(value) =>
       match parse_decimal(value, 0) {
-        Ok(number) => Some(number)
+        Ok(number) => if number > 0 { Some(number) } else { None }
         Err(_) => None
       }
   }
@@ -152,8 +153,14 @@ fn find_capture_start(wire : String, start : Int32) -> Int32? {
 fn find_capture_message_end(
   wire : String,
   start : Int32,
+  limits : ParseLimits,
 ) -> Result[Int32, CodecError] {
-  let first = match read_field(wire, start, wire.length()) {
+  if limits.max_message_bytes <= 0 {
+    return Err(codec_error(FramingLimit, start, "invalid byte limit"))
+  }
+  let limit = start +
+    Int32::min(wire.length() - start, limits.max_message_bytes)
+  let first = match read_field(wire, start, limit) {
     Ok(field) => field
     Err(error) => return Err(error)
   }
@@ -166,7 +173,7 @@ fn find_capture_message_end(
       ),
     )
   }
-  let second = match read_field(wire, first.1, wire.length()) {
+  let second = match read_field(wire, first.1, limit) {
     Ok(field) => field
     Err(error) => return Err(error)
   }
@@ -179,34 +186,22 @@ fn find_capture_message_end(
       ),
     )
   }
-  let body_length = match parse_decimal(second.0.value, first.1) {
+  let body_length = match parse_decimal(second.0.value, first.1 + 2) {
     Ok(length) => length
     Err(error) => return Err(error)
   }
-  let checksum_start = second.1 + body_length
-  let end = checksum_start + 7
-  if body_length > 2_000_000 || end > wire.length() {
+  if body_length > limit - second.1 - 7 {
     return Err(
       codec_error(
         BodyLengthMismatch,
         second.1,
-        "capture record is truncated or exceeds the framing limit",
+        "capture record is truncated or exceeds its configured limit",
       ),
     )
   }
-  if end <= start {
-    return Err(
-      codec_error(
-        BodyLengthMismatch,
-        start,
-        "capture framing arithmetic overflowed",
-      ),
-    )
-  }
+  let end = second.1 + body_length + 7
   Ok(end)
 }
-
-///|
 
 ///|
 fn capture_sequence_state_index(
@@ -266,6 +261,7 @@ fn append_record_findings(
         begin_string: record.begin_string,
         sender: record.sender,
         target: record.target,
+        exhausted: false,
         next_expected: None,
       })
       sequence_states.length() - 1
@@ -279,9 +275,30 @@ fn append_record_findings(
         begin_string: state.begin_string,
         sender: state.sender,
         target: state.target,
+        exhausted: false,
         next_expected: Some(2),
       }
     Some(actual) => {
+      if state.exhausted {
+        let code = if record.possible_duplicate {
+          CaptureDuplicateSequence
+        } else {
+          CaptureOutOfOrderSequence
+        }
+        findings.push(
+          capture_finding(
+            code,
+            record.byte_offset,
+            record.message_index,
+            None,
+            Some(actual),
+            record.sender,
+            record.target,
+            "sequence range exhausted; reset required",
+          ),
+        )
+        return
+      }
       match state.next_expected {
         None => ()
         Some(expected) =>
@@ -330,7 +347,12 @@ fn append_record_findings(
           begin_string: state.begin_string,
           sender: state.sender,
           target: state.target,
-          next_expected: Some(actual + 1),
+          exhausted: actual == 2_147_483_647,
+          next_expected: if actual == 2_147_483_647 {
+            None
+          } else {
+            Some(actual + 1)
+          },
         }
       }
     }
@@ -338,7 +360,7 @@ fn append_record_findings(
 }
 
 ///|
-/// Scan concatenated SOH-delimited FIX messages and audit framing and per-session sequence order.
+/// Scan concatenated length-framed FIX messages and audit framing and per-session sequence order.
 /// Newline/CRLF separators between messages are tolerated; other garbage is reported and resynchronized.
 pub fn audit_capture(
   wire : String,
@@ -384,7 +406,7 @@ pub fn audit_capture(
             ),
           )
         }
-        match find_capture_message_end(wire, start) {
+        match find_capture_message_end(wire, start, limits) {
           Err(error) => {
             findings.push(
               capture_finding(
@@ -402,8 +424,20 @@ pub fn audit_capture(
           }
           Ok(end) => {
             let frame = wire[start:end].to_owned()
-            match parse_message(frame, limits~) {
+            // Even an invalid Data field may contain an entire valid FIX frame.
+            // Rescan only when the outer envelope itself cannot be trusted.
+            let parsed = match verify_envelope(frame, limits) {
               Err(error) => {
+                cursor = start + 2
+                Err(error)
+              }
+              Ok((begin, body_start)) => {
+                cursor = end
+                parse_body(frame, begin, body_start, limits)
+              }
+            }
+            match parsed {
+              Err(error) =>
                 findings.push(
                   capture_finding(
                     CaptureFramingError,
@@ -416,8 +450,6 @@ pub fn audit_capture(
                     error.detail,
                   ),
                 )
-                cursor = start + 2
-              }
               Ok(message) => {
                 let record = capture_record(
                   start,
@@ -427,7 +459,6 @@ pub fn audit_capture(
                 )
                 append_record_findings(sequence_states, findings, record)
                 records.push(record)
-                cursor = end
                 consumed = end
               }
             }

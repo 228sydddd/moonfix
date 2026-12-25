@@ -8,11 +8,7 @@ fn main {
     exit_process(2)
   } else {
     let path = args[0]
-    let wire = if path == "-" {
-      read_capture_stdin()
-    } else {
-      read_capture(path)
-    }
+    let wire = read_capture(path)
     let audit = @moonfix.audit_capture(wire)
     print_stdout(@moonfix.capture_audit_jsonl(audit))
     if audit.findings.length() > 0 {
@@ -29,12 +25,26 @@ extern "js" fn command_line_arguments() -> FixedArray[String] =
 ///|
 #cfg(target="js")
 extern "js" fn read_capture(path : String) -> String =
-  #| (path) => { const fs = require("node:fs"); const size = fs.statSync(path).size; if (size > 67108864) throw new Error("capture file exceeds 64 MiB limit"); return fs.readFileSync(path, "utf8"); }
-
-///|
-#cfg(target="js")
-extern "js" fn read_capture_stdin() -> String =
-  #| () => { const fs = require("node:fs"); const data = fs.readFileSync(0); if (data.length > 67108864) throw new Error("capture input exceeds 64 MiB limit"); return data.toString("utf8"); }
+  #| (path) => {
+  #|   const fs = require("node:fs");
+  #|   const fd = path === "-" ? 0 : fs.openSync(path, "r");
+  #|   try {
+  #|     const limit = 64 * 1024 * 1024;
+  #|     const buf = Buffer.alloc(65536);
+  #|     const chunks = [];
+  #|     let total = 0;
+  #|     for (;;) {
+  #|       const n = fs.readSync(fd, buf, 0, Math.min(buf.length, limit - total + 1), null);
+  #|       if (!n) break;
+  #|       total += n;
+  #|       if (total > limit) throw new Error("capture exceeds 64 MiB limit");
+  #|       chunks.push(buf.toString("latin1", 0, n));
+  #|     }
+  #|     return chunks.join("");
+  #|   } finally {
+  #|     if (path !== "-") fs.closeSync(fd);
+  #|   }
+  #| }
 
 ///|
 #cfg(target="js")

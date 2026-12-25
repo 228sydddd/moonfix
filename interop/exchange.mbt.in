@@ -1,0 +1,33 @@
+///|
+extern "js" fn read(path : String) -> Bytes =
+  #| path => new Uint8Array(require("node:fs").readFileSync(path))
+
+///|
+extern "js" fn write(path : String, bytes : Bytes) -> Unit =
+  #| (path, bytes) => require("node:fs").writeFileSync(path, bytes)
+
+///|
+fn main {
+  for tag in [96, 355] {
+    let prefix = tag.to_string()
+    let msg = @moonfix.parse_bytes(read(prefix + ".in")).unwrap()
+    let mut saw_data = false
+    let mut saw_seq = false
+    let mut saw_flag = false
+    for i, field in msg.fields {
+      if field.tag == tag {
+        let expected = if tag == 96 { b"A\x01B\x00\x01\x80\xff=\x01" } else { b"A\x01B\x00\x01\xc3\xa9=\x01" }
+        guard field.octets().unwrap() == expected else { abort("payload mismatch") }
+        saw_data = true
+      } else if field.tag == 34 && field.value == "6" {
+        msg.fields[i] = { tag: 34, value: "7" }
+        saw_seq = true
+      } else if field.tag == 141 && field.value == "N" {
+        saw_flag = true
+      }
+    }
+    guard saw_data && saw_seq && (tag != 96 || saw_flag) else { abort("lost field") }
+    write(prefix + ".out", @moonfix.encode_bytes(msg).unwrap())
+    println("MoonFIX read QuickFIX/J tag=" + prefix + " seq=6")
+  }
+}

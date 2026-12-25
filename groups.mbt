@@ -139,15 +139,16 @@ pub fn parse_group(
     entries.push({ fields: entry_fields, first_field_index: first_index, })
     entry_index += 1
   }
-  if cursor < message.fields.length() &&
-    group_has_tag(definition, message.fields[cursor].tag) {
-    return Err(
-      codec_error(
-        GroupFieldUnexpected,
-        cursor,
-        "group contains member fields beyond its declared entry count",
-      ),
-    )
+  for i, field in message.fields {
+    if (i < count_index || i >= cursor) && group_has_tag(definition, field.tag) {
+      return Err(
+        codec_error(
+          GroupFieldUnexpected,
+          i,
+          "group member outside declared entries",
+        ),
+      )
+    }
   }
   Ok({ count_tag_index: count_index, entries, next_field_index: cursor, })
 }

@@ -1,5 +1,5 @@
 ///|
-/// A raw FIX field; order and duplicate tags are intentionally preserved.
+/// Value stores one code unit (0..255) per byte, not UTF-8 text; order and duplicate tags are intentionally preserved.
 pub(all) struct Field {
   tag : Int32
   value : String
