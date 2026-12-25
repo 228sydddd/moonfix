@@ -48,9 +48,6 @@ pub(all) struct CaptureAudit {
 
 ///|
 priv struct CaptureSequenceState {
-  begin_string : String
-  sender : String
-  target : String
   exhausted : Bool
   next_expected : Int32?
 }
@@ -151,23 +148,36 @@ fn find_capture_start(
 fn recovery_offset(wire : String, start : Int32, limits : ParseLimits) -> Int32 {
   let limit = start +
     Int32::min(wire.length() - start, limits.max_message_bytes)
-  let mut safe_offset = start + 2
-  let mut cursor = start
-  let mut previous_tag = 0
+  // Every apparent start before the next SOH shares one header suffix.
+  // A non-ASCII byte or EOF invalidates them all. A cut, on the other
+  // hand, may merge a checksummed successor into the first header.
+  if limits.max_message_bytes <= 0 {
+    return wire.length()
+  }
+  let mut sep = start + 2
+  while sep < wire.length() && wire[sep] != '\u{1}' {
+    if wire.code_unit_at(sep).to_int() > 127 {
+      return sep + 1
+    }
+    sep += 1
+  }
+  if sep == wire.length() {
+    return sep
+  }
+  if crossing_frame(wire, start + 2, sep, limits) is Some(candidate) {
+    return candidate
+  }
+  let mut safe_offset = sep + 1
+  let mut cursor = safe_offset
+  let mut previous_tag = 8
   while cursor < limit {
     let (field, next) = match read_field(wire, cursor, limit) {
       Err(_) => break
       Ok(pair) => pair
     }
-    if field.tag == 8 && cursor == start {
-      // A short first header can absorb a complete next BeginString.
-      if find_capture_start(field.value, 0) is Some(inner) {
-        return start + 2 + inner
-      }
-    }
     // A cut can merge the next 8 into the previous value (141=8=FIX.4.4).
     // Do not walk across a second header and skip the next frame's Data.
-    if (field.tag == 8 && cursor != start) ||
+    if field.tag == 8 ||
       (field.tag == 9 && previous_tag != 8) ||
       (field.tag == 35 && previous_tag != 9) {
       break
@@ -200,20 +210,8 @@ fn recovery_offset(wire : String, start : Int32, limits : ParseLimits) -> Int32 
       // A truncated Data value can overlap the start of a real next frame.
       // Only a checksummed frame extending *outside* the declared payload
       // can override its length. A complete embedded frame is never evidence.
-      let mut probe = cursor
-      while probe < payload_end {
-        let candidate = match
-          find_capture_start(wire, probe, until=payload_end) {
-          Some(offset) => offset
-          None => break
-        }
-        if find_capture_message_end(wire, candidate, limits) is Ok(end) &&
-          end > payload_end &&
-          end - candidate <= limits.max_message_bytes &&
-          verify_trailer(wire, candidate, end) is Ok(_) {
-          return candidate
-        }
-        probe = candidate + 2
+      if crossing_frame(wire, cursor, payload_end, limits) is Some(candidate) {
+        return candidate
       }
       safe_offset = payload_end
       if safe_offset >= limit || wire[safe_offset] != '\u{1}' {
@@ -224,6 +222,78 @@ fn recovery_offset(wire : String, start : Int32, limits : ParseLimits) -> Int32 
     }
   }
   find_capture_start(wire, safe_offset).unwrap_or(wire.length())
+}
+
+///|
+// All possible 8= starts within one ASCII run share the same BodyLength,
+// trailer and checksum suffix. Inspect each run once, even for binary Data
+// containing thousands of apparent starts. Only a frame crossing the Data
+// boundary can be evidence of a truncated outer message.
+fn crossing_frame(
+  wire : String,
+  start : Int32,
+  payload_end : Int32,
+  limits : ParseLimits,
+) -> Int32? {
+  let limit = payload_end +
+    Int32::min(wire.length() - payload_end, limits.max_message_bytes)
+  let mut probe = start
+  while probe < payload_end {
+    let first = match find_capture_start(wire, probe, until=payload_end) {
+      Some(pos) => pos
+      None => break
+    }
+    let mut sep = first + 2
+    while sep < limit &&
+          wire[sep] != '\u{1}' &&
+          wire.code_unit_at(sep).to_int() <= 127 {
+      sep += 1
+    }
+    if sep >= limit {
+      break
+    }
+    probe = sep + 1
+    if wire[sep] != '\u{1}' ||
+      sep == first + 2 ||
+      limit - probe < 4 ||
+      wire[probe] != '9' ||
+      wire[probe + 1] != '=' {
+      continue
+    }
+    let end = match capture_end_from_length(wire, probe, limit) {
+      Ok(n) if n > payload_end => n
+      _ => continue
+    }
+    let left = Int32::max(first, end - limits.max_message_bytes)
+    let right = Int32::min(payload_end, sep - 2)
+    if left >= right {
+      continue
+    }
+    let expected = match trailer_checksum(wire, end) {
+      Ok(n) => n
+      Err(_) => continue
+    }
+    // Several starts can have the same checksum modulo 256. During
+    // recovery prefer an exact FIX.4.4 header over a prefix of garbage;
+    // otherwise preserve the earliest checksummed ASCII BeginString.
+    let mut fallback = None
+    let mut sum = wire_sum(wire, left, end - 7)
+    for pos in left..<right {
+      if sum == expected && wire[pos] == '8' && wire[pos + 1] == '=' {
+        if sep - pos == 9 && wire[pos + 2:sep].to_owned() == "FIX.4.4" {
+          return Some(pos)
+        }
+        if fallback is None {
+          fallback = Some(pos)
+        }
+      }
+      sum = (sum + 256 - wire.code_unit_at(pos).to_int()) % 256
+    }
+    if fallback is Some(_) {
+      return fallback
+    }
+  }
+  None
 }
 
 ///|
@@ -250,7 +320,16 @@ fn find_capture_message_end(
       ),
     )
   }
-  let second = match read_field(wire, first.1, limit) {
+  capture_end_from_length(wire, first.1, limit)
+}
+
+///|
+fn capture_end_from_length(
+  wire : String,
+  length_start : Int32,
+  limit : Int32,
+) -> Result[Int32, CodecError] {
+  let second = match read_field(wire, length_start, limit) {
     Ok(field) => field
     Err(error) => return Err(error)
   }
@@ -258,12 +337,12 @@ fn find_capture_message_end(
     return Err(
       codec_error(
         InvalidField,
-        first.1,
+        length_start,
         "BodyLength (9) must follow BeginString",
       ),
     )
   }
-  let body_length = match parse_decimal(second.0.value, first.1 + 2) {
+  let body_length = match parse_decimal(second.0.value, length_start + 2) {
     Ok(length) => length
     Err(error) => return Err(error)
   }
@@ -277,23 +356,8 @@ fn find_capture_message_end(
 }
 
 ///|
-fn capture_sequence_state_index(
-  states : Array[CaptureSequenceState],
-  record : CaptureRecord,
-) -> Int32? {
-  for index, state in states {
-    if state.begin_string == record.begin_string &&
-      state.sender == record.sender &&
-      state.target == record.target {
-      return Some(index)
-    }
-  }
-  None
-}
-
-///|
 fn append_record_findings(
-  sequence_states : Array[CaptureSequenceState],
+  sequence_states : Map[(String, String, String), CaptureSequenceState],
   findings : Array[CaptureFinding],
   record : CaptureRecord,
   message : Message,
@@ -327,31 +391,14 @@ fn append_record_findings(
     )
     return
   }
-  let state_index = match
-    capture_sequence_state_index(sequence_states, record) {
-    Some(index) => index
-    None => {
-      sequence_states.push({
-        begin_string: record.begin_string,
-        sender: record.sender,
-        target: record.target,
-        exhausted: false,
-        next_expected: None,
-      })
-      sequence_states.length() - 1
-    }
-  }
-  let state = sequence_states[state_index]
+  let key = (record.begin_string, record.sender, record.target)
+  let state = sequence_states
+    .get(key)
+    .unwrap_or({ exhausted: false, next_expected: None, })
   match record.sequence_number {
     None => ()
     Some(_) if record.reset_sequence_numbers =>
-      sequence_states[state_index] = {
-        begin_string: state.begin_string,
-        sender: state.sender,
-        target: state.target,
-        exhausted: false,
-        next_expected: Some(2),
-      }
+      sequence_states[key] = { exhausted: false, next_expected: Some(2), }
     Some(actual) => {
       if state.exhausted {
         let code = if record.possible_duplicate {
@@ -390,7 +437,7 @@ fn append_record_findings(
         }
         match (mode, reset_target(message, minimum)) {
           (Ok(false), Ok(n)) => {
-            sequence_states[state_index] = { ..state, next_expected: Some(n), }
+            sequence_states[key] = { ..state, next_expected: Some(n), }
             return
           }
           (Ok(true), Ok(n)) => next_number = Some(n)
@@ -455,10 +502,7 @@ fn append_record_findings(
       }
       if state.next_expected is None ||
         (state.next_expected is Some(value) && actual >= value) {
-        sequence_states[state_index] = {
-          begin_string: state.begin_string,
-          sender: state.sender,
-          target: state.target,
+        sequence_states[key] = {
           exhausted: next_number is None,
           next_expected: next_number,
         }
@@ -476,7 +520,8 @@ pub fn audit_capture(
 ) -> CaptureAudit {
   let records : Array[CaptureRecord] = []
   let findings : Array[CaptureFinding] = []
-  let sequence_states : Array[CaptureSequenceState] = []
+  let sequence_states : Map[(String, String, String), CaptureSequenceState] = Map([],
+  )
   let mut cursor = 0
   let mut consumed = 0
   while cursor < wire.length() {

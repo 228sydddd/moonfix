@@ -55,6 +55,35 @@ def test(path):
     for damaged in [nested[:-4] + b'999\001', nested[:-5], nested[:-10], nested[:-14]]:
         rows = audit(damaged + good, 1)
         assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == [(1, len(damaged))]
+    # A damaged envelope can contain dense false starts. In the last case
+    # the real next frame starts in the same ASCII run and extends beyond Data.
+    for payload in [b'8=' * 131072, b'8=' * 4096 + b'\x019=12\x01bad',
+                    b'8=' * 4096 + b'\xff' + inner]:
+        outer = frame(2, b'95=%d\00196=' % len(payload) + payload + b'\001')
+        damaged = outer[:-4] + b'999\001'
+        rows = audit(damaged + good, 1)
+        assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == [(1, len(damaged))]
+    for prefix in [b'8=' * 17, b'8=\xff8=\x01', b'\0\xff', b'8=FIX.4.4\0019=x\001']:
+        outer = frame(2, b'95=%d\00196=' % (len(prefix) + 5) + prefix + b'ABCDE\001')
+        damaged = outer[:outer.index(b'96=') + 3 + len(prefix)]
+        rows = audit(damaged + good, 1)
+        assert [r['offset'] for r in rows if r['type'] == 'message'] == [len(damaged)]
+    # Broken first headers must not cause one scan per apparent start.
+    # The cut prefix creates several equal checksums; prefer the FIX.4.4 header.
+    for suffix in [b'bad\xff\x01', b'bad\x01', b'cut']:
+        damaged = b'8=' * 32768 + suffix
+        rows = audit(damaged + good, 1)
+        assert [r['offset'] for r in rows if r['type'] == 'message'] == [len(damaged)]
+        assert 1 <= sum(r['type'] == 'finding' for r in rows) <= 2
+    # A tuple key separates identifiers even when they contain delimiters.
+    def direction(sender, target, seq):
+        body = b'35=D\00149=%s\00156=%s\00134=%d\001' % (sender, target, seq)
+        head = b'8=FIX.4.4\0019=%d\001' % len(body) + body
+        return head + b'10=%03d\001' % (sum(head) % 256)
+    ids = [(b'A:B', b'C'), (b'A', b'B:C')] + [(b'S%d' % i, b'T') for i in range(2048)]
+    data = b''.join(direction(s, t, i + 1) for i, (s, t) in enumerate(ids))
+    data += b''.join(direction(s, t, i + 2) for i, (s, t) in reversed(list(enumerate(ids))))
+    assert len(audit(data, 0)) == 2 * len(ids)
     padded = frame(1).split(b'\001', 2)[2][:-7].replace(b'34=1\001', b'34=0001\001').replace(b'141=N', b'141=Y')
     prefix = b'8=FIX.4.4\0019=%d\001' % len(padded) + padded
     reset = prefix + b'10=%03d\001' % (sum(prefix) % 256)

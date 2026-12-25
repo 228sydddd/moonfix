@@ -1,4 +1,4 @@
-# MoonFIX 0.1.3：二进制字段与互操作验证
+# MoonFIX 0.1.4：二进制字段与互操作验证
 
 相对 0.1.0，新增 `parse_bytes`、`encode_bytes`、`data_fields` 和 `Field::octets`。修复 SOH 截断、文件与标准输入转码、字典只查首个长度、可选组和多条目组误判、序号上溢以及错误帧内嵌报文误计。编解码器也更严格：空普通值、前导零标签、缺失或重复的 MsgType、不相邻或长度不符的 Data 都会报错。
 
@@ -108,3 +108,7 @@ QuickFIX/J validated MoonFIX output: 5 tag=355 seq=7
 - `35` 必须是唯一的首个正文字段。手工构造的消息也检查 BeginString、普通字段里的 SOH 和非字节码元。
 - `95=X`、`354=X` 和 `93=X` 的非数字值报告 `InvalidField`，保留出错字节位置；非法 `9=X` 才属于 `InvalidBodyLength`。紧跟坏帧的正常帧被恢复时，坏帧的诊断不得落在正常帧内。
 - 运行 `moon test --target js --deny-warn` 可复核字典、编码和数值边界；`python interop/capture.py` 同时验证文件和标准输入、每个截断位置的恢复结果及错误偏移。
+
+## 0.1.4：入站消息与损坏抓包
+
+手工构造的消息也必须满足编码器的结构检查。`session_test.mbt` 覆盖空或错位的 MsgType、错误的 Length/Data 以及合法的二进制入站消息。`python interop/capture.py` 另测损坏帧内密集的 `8=`、截断的首字段和多方向交错序号，比较文件及 stdin 输出，检查恢复位置。公开 API 不变。

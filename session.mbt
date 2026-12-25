@@ -279,12 +279,38 @@ fn with_sequences(
 }
 
 ///|
+// Callers can restore this public struct without using new_session_state.
+// A nonpositive expectation would create an illegal ResendRequest range.
+fn session_header_error(state : SessionState) -> SessionError? {
+  if state.next_inbound_seq <= 0 || state.next_outbound_seq <= 0 {
+    return Some(
+      session_error(
+        InvalidSessionField,
+        34,
+        "session sequence numbers must be positive",
+      ),
+    )
+  }
+  if state.begin_string.is_empty() ||
+    contains_non_ascii(state.begin_string) ||
+    contains_soh(state.begin_string) {
+    return Some(
+      session_error(InvalidSessionField, 8, "invalid session BeginString"),
+    )
+  }
+  None
+}
+
+///|
 fn outgoing(
   state : SessionState,
   msg_type : String,
   extra : Array[Field],
 ) -> Result[(Message, Int32), SessionError] {
-  if state.next_outbound_seq <= 0 || state.next_outbound_seq == 2_147_483_647 {
+  if session_header_error(state) is Some(e) {
+    return Err(e)
+  }
+  if state.next_outbound_seq == 2_147_483_647 {
     return Err(
       session_error(InvalidSessionField, 34, "outbound sequence exhausted"),
     )
@@ -298,7 +324,7 @@ fn outgoing(
   }
   let result = message(state.begin_string, fields)
   // Session actions must be encodable before callers can commit the new state.
-  match encode_message(result) {
+  match check_wire_message(result) {
     Err(e) => {
       let tag = if e.offset >= 2 && e.offset < fields.length() {
         fields[e.offset].tag
@@ -396,6 +422,9 @@ pub fn apply_inbound(
       ),
     )
   }
+  if session_header_error(state) is Some(e) {
+    return Err(e)
+  }
   if input.begin_string != state.begin_string {
     return Err(
       session_error(
@@ -422,6 +451,16 @@ pub fn apply_inbound(
         "message must contain exactly one MsgType",
       ),
     )
+  }
+  // No gap, reset or delivery may be driven by a message the wire codec
+  // would reject. Missing control fields keep their dedicated errors above.
+  if check_wire_message(input) is Err(e) {
+    let tag = if input.fields[0].tag != 35 {
+      35
+    } else {
+      input.fields[e.offset].tag
+    }
+    return Err(session_error(InvalidSessionField, tag, e.detail))
   }
   let msg_type = match session_type(input) {
     Some(value) => value

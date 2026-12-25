@@ -82,13 +82,7 @@ fn verify_envelope(
 }
 
 ///|
-// The envelope reader has already bounded `end` against the input. Check the
-// existing buffer in place so oversized records need no full-frame copy.
-fn verify_trailer(
-  wire : String,
-  start : Int32,
-  end : Int32,
-) -> Result[Unit, CodecError] {
+fn trailer_checksum(wire : String, end : Int32) -> Result[Int32, CodecError] {
   let checksum_start = end - 7
   if wire[checksum_start:checksum_start + 3] != "10=" ||
     wire[end - 1] != '\u{1}' {
@@ -100,20 +94,37 @@ fn verify_trailer(
       ),
     )
   }
-  let supplied = match
-    parse_three_digits(
-      wire[checksum_start + 3:checksum_start + 6].to_owned(),
-      checksum_start + 3,
-    ) {
-    Ok(value) => value
-    Err(error) => return Err(error)
-  }
+  parse_three_digits(
+    wire[checksum_start + 3:checksum_start + 6].to_owned(),
+    checksum_start + 3,
+  )
+}
+
+///|
+fn wire_sum(wire : String, start : Int32, end : Int32) -> Int32 {
   let mut sum = 0
   let mut i = start
-  while i < checksum_start {
+  while i < end {
     sum = (sum + wire.code_unit_at(i).to_int()) % 256
     i += 1
   }
+  sum
+}
+
+///|
+// The envelope reader has already bounded `end` against the input. Check the
+// existing buffer in place so oversized records need no full-frame copy.
+fn verify_trailer(
+  wire : String,
+  start : Int32,
+  end : Int32,
+) -> Result[Unit, CodecError] {
+  let checksum_start = end - 7
+  let supplied = match trailer_checksum(wire, end) {
+    Ok(value) => value
+    Err(error) => return Err(error)
+  }
+  let sum = wire_sum(wire, start, checksum_start)
   if supplied != sum {
     return Err(
       codec_error(
@@ -194,15 +205,15 @@ fn parse_body(
 }
 
 ///|
-/// Encode a message with computed BodyLength and CheckSum fields.
-pub fn encode_message(message : Message) -> Result[String, CodecError] {
+// The reducer also accepts hand-built messages. Check the same invariants
+// there without allocating an encoded copy of the entire frame.
+fn check_wire_message(message : Message) -> Result[Unit, CodecError] {
   if message.begin_string.length() == 0 || contains_soh(message.begin_string) {
     return Err(codec_error(InvalidField, 0, "BeginString cannot be empty"))
   }
   if contains_non_ascii(message.begin_string) {
     return Err(codec_error(NonAscii, 2, "BeginString must be ASCII"))
   }
-  let builder = StringBuilder()
   let mut pending : Int32? = None
   for i, field in message.fields {
     if field.tag <= 0 {
@@ -236,8 +247,6 @@ pub fn encode_message(message : Message) -> Result[String, CodecError] {
     if wire_value_error(field) is Some(detail) {
       return Err(codec_error(InvalidField, i, detail))
     }
-    builder.write_string(field.tag.to_string())
-    builder.write_char('=')
     match data_tag_for(field.tag) {
       Some(data) => {
         if i + 1 >= message.fields.length() || message.fields[i + 1].tag != data {
@@ -259,19 +268,30 @@ pub fn encode_message(message : Message) -> Result[String, CodecError] {
             ),
           )
         }
-        // Keep the validated spelling: a dictionary may require e.g. "003".
-        builder.write_string(field.value)
         pending = Some(field.tag)
       }
-      None => {
-        builder.write_string(field.value)
-        pending = None
-      }
+      None => pending = None
     }
-    builder.write_char('\u{1}')
   }
   if message.fields.is_empty() {
     return Err(codec_error(InvalidField, 0, "missing MsgType"))
+  }
+  Ok(())
+}
+
+///|
+/// Encode a message with computed BodyLength and CheckSum fields.
+pub fn encode_message(message : Message) -> Result[String, CodecError] {
+  if check_wire_message(message) is Err(e) {
+    return Err(e)
+  }
+  let builder = StringBuilder()
+  for field in message.fields {
+    builder.write_string(field.tag.to_string())
+    builder.write_char('=')
+    // Preserve validated spelling, including zero-padded Length enums.
+    builder.write_string(field.value)
+    builder.write_char('\u{1}')
   }
   let body = builder.to_string()
   let prefix = "8=" +
@@ -280,12 +300,7 @@ pub fn encode_message(message : Message) -> Result[String, CodecError] {
     body.length().to_string() +
     "\u{1}" +
     body
-  let mut sum = 0
-  let mut i = 0
-  while i < prefix.length() {
-    sum = (sum + prefix.code_unit_at(i).to_int()) % 256
-    i += 1
-  }
+  let sum = wire_sum(prefix, 0, prefix.length())
   let checksum = if sum < 10 {
     "00" + sum.to_string()
   } else if sum < 100 {

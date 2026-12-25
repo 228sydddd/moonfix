@@ -569,3 +569,117 @@ test "refuse sequence exhaustion rather than emitting negative numbers" {
   let s = @moonfix.new_session_state("FIX.4.4", 1, 2147483647).unwrap()
   assert_true(@moonfix.apply_inbound(s, logon_message("1")) is Err(_))
 }
+
+///|
+test "inbound cannot deliver a wire-invalid message or advance state on it" {
+  let s = @moonfix.new_session_state("FIX.4.4", 1, 1).unwrap()
+  let active = @moonfix.apply_inbound(s, logon_message("1")).unwrap().state
+  let invalid = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "D", },
+    { tag: 34, value: "2", },
+    { tag: 95, value: "3", },
+    { tag: 96, value: "AB", },
+  ])
+  assert_true(@moonfix.encode_bytes(invalid) is Err(_))
+  assert_true(@moonfix.apply_inbound(active, invalid) is Err(_))
+}
+
+///|
+test "inbound must reject empty message type rather than DeliverApplication" {
+  let s = @moonfix.new_session_state("FIX.4.4", 1, 1).unwrap()
+  let active = @moonfix.apply_inbound(s, logon_message("1")).unwrap().state
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "", },
+    { tag: 34, value: "2", },
+  ])
+  assert_true(@moonfix.encode_bytes(m) is Err(_))
+  assert_true(@moonfix.apply_inbound(active, m) is Err(_))
+}
+
+///|
+test "a misplaced MsgType must not establish a session" {
+  let s = @moonfix.new_session_state("FIX.4.4", 1, 1).unwrap()
+  let m = @moonfix.message("FIX.4.4", [
+    { tag: 34, value: "1", },
+    { tag: 35, value: "A", },
+    { tag: 98, value: "0", },
+    { tag: 108, value: "30", },
+  ])
+  assert_true(@moonfix.encode_bytes(m) is Err(_))
+  assert_true(@moonfix.apply_inbound(s, m) is Err(_))
+}
+
+///|
+test "reject malformed fields before gap, reset, or delivery; allow binary Data" {
+  let s = @moonfix.new_session_state("FIX.4.4", 1, 1).unwrap()
+  let active = @moonfix.apply_inbound(s, logon_message("1")).unwrap().state
+  for (kind, seq) in [("D", "2"), ("D", "9"), ("4", "2"), ("5", "2")] {
+    let m = @moonfix.message("FIX.4.4", [
+      { tag: 35, value: kind, },
+      { tag: 34, value: seq, },
+    ])
+    if kind == "4" {
+      m.fields.push({ tag: 36, value: "10", })
+    }
+    for tag in [0, 8, 9, 10, 96, 58] {
+      let bad = @moonfix.message(
+        "FIX.4.4",
+        [..m.fields, { tag, value: "A\u{1}B", }],
+      )
+      assert_true(
+        @moonfix.apply_inbound(active, bad)
+        is Err({ kind: @moonfix.InvalidSessionField, .. }),
+      )
+    }
+  }
+  let pair = @moonfix.data_fields(96, b"\x00\x01\xff").unwrap()
+  let good = @moonfix.message(
+    "FIX.4.4",
+    [{ tag: 35, value: "D", }, { tag: 34, value: "2", }, ..pair],
+  )
+  let tr = @moonfix.apply_inbound(active, good).unwrap()
+  assert_eq(tr.state.next_inbound_seq, 3)
+  assert_true(tr.actions is [@moonfix.DeliverApplication(_)])
+}
+
+///|
+test "restored counters cannot generate an invalid recovery range or advance" {
+  let s = @moonfix.new_session_state("FIX.4.4", 1, 1).unwrap()
+  let active = @moonfix.apply_inbound(s, logon_message("1")).unwrap().state
+  for n in [0, -1, -2147483648] {
+    for
+      bad in [
+        { ..active, next_inbound_seq: n, },
+        { ..active, next_outbound_seq: n, },
+      ] {
+      assert_true(
+        @moonfix.apply_inbound(bad, heartbeat_message("2", None))
+        is Err({ tag: 34, .. }),
+      )
+      assert_true(
+        @moonfix.apply_inbound(bad, heartbeat_message("4", None))
+        is Err({ tag: 34, .. }),
+      )
+      assert_true(@moonfix.send_heartbeat(bad) is Err({ tag: 34, .. }))
+      assert_true(
+        @moonfix.start_test_request(bad, "probe") is Err({ tag: 34, .. }),
+      )
+      assert_true(
+        @moonfix.send_resend_request(bad, 1, 0) is Err({ tag: 34, .. }),
+      )
+      assert_true(@moonfix.send_logout(bad) is Err({ tag: 34, .. }))
+    }
+  }
+  let broken = { ..active, begin_string: "\u{100}", }
+  assert_true(
+    @moonfix.send_heartbeat(broken, test_request_id=Some("id"))
+    is Err({ tag: 8, .. }),
+  )
+  let valid = @moonfix.apply_inbound(active, heartbeat_message("4", None)).unwrap()
+  guard valid.actions is [@moonfix.SendMessage(request)] else {
+    fail("missing recovery action")
+  }
+  assert_eq(request.fields[2].value, "2")
+  assert_eq(request.fields[3].value, "3")
+  assert_eq(active.next_inbound_seq, 2)
+}
