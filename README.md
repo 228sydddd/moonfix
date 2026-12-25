@@ -4,6 +4,8 @@
 
 MoonFIX is a MoonBit library and offline capture auditor for the classic FIX 4.4 TagValue protocol. It parses SOH-delimited frames, checks `BodyLength` and `CheckSum`, and exposes caller-owned dictionary validation, flat repeating-group parsing, deterministic session transitions, and JSON Lines capture reports.
 
+The current source distinguishes an empty Data value from a NUL byte: omit both optional fields when there is no payload. Recovery from damaged frames is best effort. See [protocol behavior and limits](docs/protocol-behavior.md).
+
 ## Workflows
 
 - Gateway and client developers parse inbound frames into ordered fields and encode outbound messages with calculated framing fields.
@@ -28,7 +30,7 @@ MoonFIX does not implement sockets/TLS, venue connectivity, order execution, FIX
 ## Install
 
 ```sh
-moon add 228sydddd/moonfix@0.1.1
+moon add 228sydddd/moonfix@0.1.2
 ```
 
 The library is checked on `wasm`, `wasm-gc`, and `js`. The file CLI requires Node.js and the MoonBit JavaScript target. The library has no external MoonBit runtime dependency.
@@ -71,7 +73,7 @@ fn main {
 
 Run `moon run . --target js` and expect `141=N; next=2`. The example unwraps known fixtures only. For untrusted input, handle `Err` and inspect `offset` and `detail`. `data_fields` derives the length from bytes; the encoder rejects inconsistent manual lengths.
 
-Use a peer-specific `Dictionary` with `validate_message`. `apply_inbound` returns new state and ordered actions without I/O. For `send_heartbeat` and `send_resend_request`, carry the returned state forward. [API](pkg.generated.mbti) · [0.1.1: field matrix, test log and licensing](docs/data-fields.md)
+Use a peer-specific `Dictionary` with `validate_message`. `apply_inbound` returns new state and ordered actions without I/O. For `send_heartbeat` and `send_resend_request`, carry the returned state forward. [API](pkg.generated.mbti) · [0.1.2: field matrix, test log and licensing](docs/data-fields.md)
 
 ## Capture CLI
 

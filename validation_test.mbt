@@ -154,6 +154,9 @@ test "dictionary validation catches duplicate singleton and unknown tags" {
   let mut duplicate = false
   let mut unknown = false
   for issue in report.issues {
+    assert_false(
+      issue.code is @moonfix.DuplicateField && issue.field_index == 1,
+    )
     if issue.code is @moonfix.DuplicateField &&
       issue.tag == 11 &&
       issue.field_index == 2 {

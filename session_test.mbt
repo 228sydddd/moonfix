@@ -123,18 +123,31 @@ test "session reducer emits resend request for a gap without advancing inbound s
     Ok(value) => value
     Err(error) => fail(error.detail)
   }
-  let gap = @moonfix.message("FIX.4.4", [
+  let invalid_logon = @moonfix.message("FIX.4.4", [
     { tag: 35, value: "A", },
     { tag: 34, value: "3", },
     { tag: 108, value: "30", },
+  ])
+  assert_true(
+    @moonfix.apply_inbound(state, invalid_logon) is Err({ tag: 98, .. }),
+  )
+  let state = @moonfix.apply_inbound(state, logon_message("1")).unwrap().state
+  let gap = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "0", },
+    { tag: 34, value: "3", },
   ])
   let transition = match @moonfix.apply_inbound(state, gap) {
     Ok(value) => value
     Err(error) => fail(error.detail)
   }
   assert_true(!transition.accepted)
-  assert_eq(transition.state.next_inbound_seq, 1)
-  assert_true(transition.actions[0] is @moonfix.SendMessage(_))
+  assert_eq(transition.state.next_inbound_seq, 2)
+  guard transition.actions[0] is @moonfix.SendMessage(request) else {
+    fail("missing request")
+  }
+  assert_eq(request.fields[0].value, "2")
+  assert_eq(request.fields[2].value, "2")
+  assert_eq(request.fields[3].value, "2")
 }
 
 ///|

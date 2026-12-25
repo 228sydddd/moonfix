@@ -75,8 +75,23 @@ fn verify_envelope(
       ),
     )
   }
+  match verify_trailer(wire, 0, wire.length()) {
+    Err(e) => Err(e)
+    Ok(_) => Ok((first.0.value, body_start))
+  }
+}
+
+///|
+// The envelope reader has already bounded `end` against the input. Check the
+// existing buffer in place so oversized records need no full-frame copy.
+fn verify_trailer(
+  wire : String,
+  start : Int32,
+  end : Int32,
+) -> Result[Unit, CodecError] {
+  let checksum_start = end - 7
   if wire[checksum_start:checksum_start + 3] != "10=" ||
-    wire[wire.length() - 1] != '\u{1}' {
+    wire[end - 1] != '\u{1}' {
     return Err(
       codec_error(
         InvalidChecksum,
@@ -94,7 +109,7 @@ fn verify_envelope(
     Err(error) => return Err(error)
   }
   let mut sum = 0
-  i = 0
+  let mut i = start
   while i < checksum_start {
     sum = (sum + wire.code_unit_at(i).to_int()) % 256
     i += 1
@@ -108,7 +123,7 @@ fn verify_envelope(
       ),
     )
   }
-  Ok((first.0.value, body_start))
+  Ok(())
 }
 
 ///|
@@ -210,12 +225,12 @@ pub fn encode_message(message : Message) -> Result[String, CodecError] {
         ),
       )
     }
-    if pending is None && (field.value.is_empty() || contains_soh(field.value)) {
+    if field.value.is_empty() || (pending is None && contains_soh(field.value)) {
       return Err(
         codec_error(
           InvalidField,
           i,
-          "ordinary fields must be nonempty and cannot contain SOH",
+          "fields cannot be empty; SOH requires a Data field",
         ),
       )
     }
@@ -338,6 +353,11 @@ fn read_field(
         )
       }
       // Do not add an untrusted length until it fits inside this body's boundary.
+      if n == 0 {
+        return Err(
+          codec_error(InvalidField, value_start, "Data cannot be empty"),
+        )
+      }
       if n >= limit - value_start {
         return Err(
           codec_error(

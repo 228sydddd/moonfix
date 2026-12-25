@@ -68,6 +68,14 @@ pub fn data_fields(
 ) -> Result[Array[Field], CodecError] {
   match length_tag_for(data_tag) {
     None => Err(codec_error(InvalidTag, 0, "not a standard FIX 4.4 Data tag"))
+    Some(_) if payload.is_empty() =>
+      Err(
+        codec_error(
+          InvalidField,
+          0,
+          "Data cannot be empty; omit both optional fields",
+        ),
+      )
     Some(tag) =>
       Ok([
         { tag, value: payload.length().to_string(), },

@@ -4,6 +4,8 @@
 
 MoonFIX 是使用 MoonBit 编写的经典 FIX 4.4 TagValue 协议库和离线 capture 审计工具。它解析 SOH 分隔的帧，检查 `BodyLength` 和 `CheckSum`，并提供调用方自备字典验证、扁平重复组解析、确定性会话状态转换与 JSON Lines capture 报告。
 
+当前源码严格区分空数据和 NUL 字节：可选 Data 没有内容时省略整对字段。审计遇到损坏报文时只做尽力恢复。详见[协议行为与边界](docs/protocol-behavior.md)。
+
 ## 使用场景
 
 - 网关和客户端开发者：将入站帧解析为保序字段，并编码带正确 framing 字段的出站消息。
@@ -23,12 +25,12 @@ MoonFIX 是使用 MoonBit 编写的经典 FIX 4.4 TagValue 协议库和离线 ca
 
 ## 边界与限制
 
-MoonFIX 不实现 Socket/TLS、交易场所连接、订单执行、FIXT 或 FIX 5.x、完整 Orchestra 编译器、分发字典、嵌套重复组、完整定时器/会话生命周期或二进制 SBE。0.1.1 对全部 16 对标准 Length/Data 按字节读取，负载内的 SOH 不分隔字段。CLI 对文件和标准输入均限制为 64 MiB。业务字典由调用方提供，项目不捆绑字典。已与 QuickFIX/J 双向验证两类消息，不等于全量认证；未经独立验证，不应接入真实交易链路。可观察行为见[协议行为说明](docs/protocol-behavior.md)。
+MoonFIX 不实现 Socket/TLS、交易场所连接、订单执行、FIXT 或 FIX 5.x、完整 Orchestra 编译器、分发字典、嵌套重复组、完整定时器/会话生命周期或二进制 SBE。0.1.2 对全部 16 对标准 Length/Data 按字节读取，负载内的 SOH 不分隔字段。CLI 对文件和标准输入均限制为 64 MiB。业务字典由调用方提供，项目不捆绑字典。已与 QuickFIX/J 双向验证两类消息，不等于全量认证；未经独立验证，不应接入真实交易链路。可观察行为见[协议行为说明](docs/protocol-behavior.md)。
 
 ## 安装与环境
 
 ```sh
-moon add 228sydddd/moonfix@0.1.1
+moon add 228sydddd/moonfix@0.1.2
 ```
 
 库在 `wasm`、`wasm-gc` 和 `js` 目标上检查。文件及标准输入 CLI 需要 Node.js 和 MoonBit JavaScript 目标；库无外部 MoonBit 运行时依赖。
@@ -71,7 +73,7 @@ fn main {
 
 运行 `moon run . --target js`，输出 `141=N; next=2`。示例只对已知样本使用 `unwrap`；不可信输入请匹配 `Err` 并查看 `offset` 和 `detail`。`data_fields` 根据原始字节数创建一对字段。直接传入不匹配的长度会报错，不会悄悄改写。
 
-调用方可按对端配置构造 `Dictionary` 交给 `validate_message`。`apply_inbound` 返回新状态及有序动作，不执行 I/O；活动会话可通过 `send_heartbeat`、`send_resend_request` 生成消息，每次用返回的新状态继续。 [API](pkg.generated.mbti) · [0.1.1: 字段表、复现、许可](docs/data-fields.md)
+调用方可按对端配置构造 `Dictionary` 交给 `validate_message`。`apply_inbound` 返回新状态及有序动作，不执行 I/O；活动会话可通过 `send_heartbeat`、`send_resend_request` 生成消息，每次用返回的新状态继续。 [API](pkg.generated.mbti) · [0.1.2: 字段表、复现、许可](docs/data-fields.md)
 
 ## Capture CLI
 

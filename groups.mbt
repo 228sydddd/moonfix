@@ -30,12 +30,17 @@ pub fn parse_group(
     definition.max_entries <= 0 ||
     definition.member_tags.length() == 0 ||
     group_has_tag(definition, definition.count_tag) ||
-    !group_has_tag(definition, definition.delimiter_tag) {
+    definition.member_tags[0] != definition.delimiter_tag {
     return Err(
       codec_error(InvalidGroupCount, 0, "invalid repeating-group definition"),
     )
   }
   for i, tag in definition.member_tags {
+    if tag <= 0 {
+      return Err(
+        codec_error(InvalidGroupCount, 0, "group member tags must be positive"),
+      )
+    }
     for j in (i + 1)..<definition.member_tags.length() {
       if definition.member_tags[j] == tag {
         return Err(
@@ -72,7 +77,7 @@ pub fn parse_group(
         codec_error(
           InvalidGroupCount,
           count_index,
-          "group count must be a nonnegative integer",
+          "group count must be a positive integer",
         ),
       )
   }
@@ -149,6 +154,15 @@ pub fn parse_group(
         ),
       )
     }
+  }
+  if count == 0 {
+    return Err(
+      codec_error(
+        InvalidGroupCount,
+        count_index,
+        "omit an unused group instead of declaring zero entries",
+      ),
+    )
   }
   Ok({ count_tag_index: count_index, entries, next_field_index: cursor, })
 }

@@ -58,6 +58,8 @@ pub fn new_session_state(
   next_outbound_seq : Int32,
 ) -> Result[SessionState, SessionError] {
   if begin_string.length() == 0 ||
+    contains_non_ascii(begin_string) ||
+    contains_soh(begin_string) ||
     next_inbound_seq <= 0 ||
     next_outbound_seq <= 0 {
     return Err({
@@ -294,7 +296,19 @@ fn outgoing(
   for field in extra {
     fields.push(field)
   }
-  Ok((message(state.begin_string, fields), state.next_outbound_seq + 1))
+  let result = message(state.begin_string, fields)
+  // Session actions must be encodable before callers can commit the new state.
+  match encode_message(result) {
+    Err(e) => {
+      let tag = if e.offset >= 2 && e.offset < fields.length() {
+        fields[e.offset].tag
+      } else {
+        8
+      }
+      Err(session_error(InvalidSessionField, tag, e.detail))
+    }
+    Ok(_) => Ok((result, state.next_outbound_seq + 1))
+  }
 }
 
 ///|
@@ -316,6 +330,54 @@ fn session_transition(
   actions : Array[SessionAction],
 ) -> SessionTransition {
   { state, accepted, actions, }
+}
+
+///|
+// Both inputs are validated UTC timestamps. Right-pad fractional digits so
+// .123 and .123000 compare equal, without rounding a picosecond to a float.
+fn timestamp_after(a : String, b : String) -> Bool {
+  for i in 0..<Int32::max(a.length(), b.length()) {
+    if i == 17 {
+      continue
+    }
+    let left = if i < a.length() { a.code_unit_at(i).to_int() } else { 48 }
+    let right = if i < b.length() { b.code_unit_at(i).to_int() } else { 48 }
+    if left != right {
+      return left > right
+    }
+  }
+  false
+}
+
+///|
+fn reset_mode(input : Message) -> Result[Bool, SessionError] {
+  if number_of_tag(input.fields, 123) > 1 {
+    return Err(session_error(InvalidSessionField, 123, "duplicate GapFillFlag"))
+  }
+  match session_field(input, 123) {
+    Some("Y") => Ok(true)
+    Some("N") | None => Ok(false)
+    Some(_) =>
+      Err(session_error(InvalidSessionField, 123, "GapFillFlag must be Y or N"))
+  }
+}
+
+///|
+fn reset_target(
+  input : Message,
+  previous : Int32,
+) -> Result[Int32, SessionError] {
+  match session_int(input, 36) {
+    Some(n) if n > previous && number_of_tag(input.fields, 36) == 1 => Ok(n)
+    _ =>
+      Err(
+        session_error(
+          InvalidReset,
+          36,
+          "one NewSeqNo greater than the expected sequence is required",
+        ),
+      )
+  }
 }
 
 ///|
@@ -366,7 +428,7 @@ pub fn apply_inbound(
     None =>
       return Err(session_error(MissingSessionField, 35, "MsgType is missing"))
   }
-  let control_tags : Array[Int32] = [43, 122]
+  let control_tags : Array[Int32] = [43, 52, 122]
   match msg_type {
     "A" => {
       control_tags.push(98)
@@ -378,6 +440,7 @@ pub fn apply_inbound(
       control_tags.push(7)
       control_tags.push(16)
     }
+    "3" => control_tags.push(45)
     "4" => {
       control_tags.push(36)
       control_tags.push(123)
@@ -407,6 +470,10 @@ pub fn apply_inbound(
         ),
       )
   }
+  let sending_time = session_field(input, 52)
+  if sending_time is Some(sent) && !is_utc_timestamp(sent) {
+    return Err(session_error(InvalidSessionField, 52, "invalid SendingTime"))
+  }
   match session_field(input, 43) {
     None if session_field(input, 122) is Some(_) =>
       return Err(
@@ -428,7 +495,16 @@ pub fn apply_inbound(
     Some("N") => ()
     Some("Y") =>
       match session_field(input, 122) {
-        Some(value) if is_utc_timestamp(value) => ()
+        Some(value) if is_utc_timestamp(value) =>
+          if sending_time is Some(sent) && timestamp_after(value, sent) {
+            return Err(
+              session_error(
+                InvalidSessionField,
+                122,
+                "OrigSendingTime is later than SendingTime",
+              ),
+            )
+          }
         _ =>
           return Err(
             session_error(
@@ -442,6 +518,20 @@ pub fn apply_inbound(
       return Err(
         session_error(InvalidSessionField, 43, "PossDupFlag must be Y or N"),
       )
+  }
+  if msg_type != "A" && state.status is AwaitingLogon {
+    return Err(
+      session_error(
+        InvalidTransition,
+        35,
+        "Logon must establish the session before other messages",
+      ),
+    )
+  }
+  if msg_type == "A" && state.status is Active {
+    return Err(
+      session_error(InvalidTransition, 35, "Logon is already complete"),
+    )
   }
   let reset_logon = if msg_type == "A" {
     let reset_count = number_of_tag(input.fields, 141)
@@ -481,34 +571,14 @@ pub fn apply_inbound(
     false
   }
   if msg_type == "4" {
-    let gap_fill = match session_field(input, 123) {
-      Some("Y") => true
-      Some("N") | None => false
-      Some(_) =>
-        return Err(
-          session_error(InvalidSessionField, 123, "GapFillFlag must be Y or N"),
-        )
+    let gap_fill = match reset_mode(input) {
+      Ok(mode) => mode
+      Err(e) => return Err(e)
     }
     if !gap_fill {
-      if state.status is AwaitingLogon {
-        return Err(
-          session_error(
-            InvalidTransition,
-            35,
-            "SequenceReset requires an established session",
-          ),
-        )
-      }
-      let new_seq = match session_int(input, 36) {
-        Some(value) if value > state.next_inbound_seq => value
-        _ =>
-          return Err(
-            session_error(
-              InvalidReset,
-              36,
-              "Reset-mode NewSeqNo must exceed the next expected sequence",
-            ),
-          )
+      let new_seq = match reset_target(input, state.next_inbound_seq) {
+        Ok(n) => n
+        Err(e) => return Err(e)
       }
       let next = with_sequences(
         state,
@@ -535,7 +605,8 @@ pub fn apply_inbound(
       ),
     )
   }
-  if !reset_logon && seq > state.next_inbound_seq {
+  let gap = !reset_logon && seq > state.next_inbound_seq
+  if gap && msg_type != "A" {
     let (request, next_outbound) = match
       outgoing(state, "2", [
         { tag: 7, value: state.next_inbound_seq.to_string(), },
@@ -554,28 +625,20 @@ pub fn apply_inbound(
     )
     return Ok(session_transition(next, false, [SendMessage(request)]))
   }
-  if msg_type != "A" && state.status is AwaitingLogon {
-    return Err(
-      session_error(
-        InvalidTransition,
-        35,
-        "Logon must establish the session before other messages",
-      ),
-    )
-  }
   if seq == 2_147_483_647 {
     return Err(
       session_error(InvalidSessionField, 34, "inbound sequence exhausted"),
     )
   }
-  let next_inbound = if reset_logon { 2 } else { seq + 1 }
+  let next_inbound = if reset_logon {
+    2
+  } else if gap {
+    state.next_inbound_seq
+  } else {
+    seq + 1
+  }
   match msg_type {
     "A" => {
-      if state.status is Active {
-        return Err(
-          session_error(InvalidTransition, 35, "Logon is already complete"),
-        )
-      }
       let encrypt_method_count = number_of_tag(input.fields, 98)
       if encrypt_method_count == 0 {
         return Err(
@@ -657,9 +720,29 @@ pub fn apply_inbound(
         heartbeat,
         None,
       )
-      Ok(
-        session_transition(next, true, [SessionEstablished, SendMessage(reply)]),
-      )
+      if gap {
+        // Confirm the handshake before requesting recovery. Include the high
+        // Logon itself so the sender can skip it with a final GapFill.
+        let recovery = match
+          send_resend_request(next, state.next_inbound_seq, seq) {
+          Ok(value) => value
+          Err(e) => return Err(e)
+        }
+        Ok(
+          session_transition(
+            recovery.state,
+            true,
+            [SessionEstablished, SendMessage(reply), ..recovery.actions],
+          ),
+        )
+      } else {
+        Ok(
+          session_transition(next, true, [
+            SessionEstablished,
+            SendMessage(reply),
+          ]),
+        )
+      }
     }
     "0" => {
       let pending = match state.pending_test_request {
@@ -755,16 +838,9 @@ pub fn apply_inbound(
       Ok(session_transition(next, true, [ResendRequested(begin_seq, end_seq)]))
     }
     "4" => {
-      let new_seq = match session_int(input, 36) {
-        Some(value) if value > state.next_inbound_seq => value
-        _ =>
-          return Err(
-            session_error(
-              InvalidReset,
-              36,
-              "GapFill NewSeqNo must exceed the next expected sequence",
-            ),
-          )
+      let new_seq = match reset_target(input, state.next_inbound_seq) {
+        Ok(n) => n
+        Err(e) => return Err(e)
       }
       let next = with_sequences(
         state,
@@ -805,7 +881,17 @@ pub fn apply_inbound(
       }
     }
     "3" => {
-      let referenced = session_int(input, 45)
+      let referenced = match session_int(input, 45) {
+        Some(n) if n > 0 => Some(n)
+        _ =>
+          return Err(
+            session_error(
+              InvalidSessionField,
+              45,
+              "Reject requires a positive RefSeqNum",
+            ),
+          )
+      }
       let next = with_sequences(
         state,
         next_inbound,

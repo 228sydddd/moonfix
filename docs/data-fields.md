@@ -1,4 +1,4 @@
-# MoonFIX 0.1.1：二进制字段与互操作验证
+# MoonFIX 0.1.2：二进制字段与互操作验证
 
 相对 0.1.0，新增 `parse_bytes`、`encode_bytes`、`data_fields` 和 `Field::octets`。修复 SOH 截断、文件与标准输入转码、字典只查首个长度、可选组和多条目组误判、序号上溢以及错误帧内嵌报文误计。编解码器也更严格：空普通值、前导零标签、缺失或重复的 MsgType、不相邻或长度不符的 Data 都会报错。
 
@@ -57,7 +57,14 @@ python3 interop/verify.py
 - [MoonBit core](https://github.com/moonbitlang/core) 使用 Apache-2.0 及组件 NOTICE；[Node.js](https://github.com/nodejs/node/blob/main/LICENSE) 主体是 MIT，内含组件另有条款。构建、运行与测试工具由使用者提供，不嵌入本源码包。若另发编译产物或工具，需按实际包含的代码附上对应许可证、版权与 NOTICE 等声明。
 - MoonFIX 自有实现、测试和示例使用 [Apache-2.0](../LICENSE)。AI 辅助开发、测试和文档；`moon info` 从项目代码生成公共接口。没有复制 MoonSBE 源码。
 
-## 本次测试日志摘录
+## 0.1.2 修复与回归
+
+- 省略无数据的可选字段对，拒绝零长度 Data；长度为 1 的 NUL 或 SOH 仍是有效负载。扁平重复组按条目检查必填字段。
+- 会话在生成可编码的应答后才推进状态。补齐高序号登录、重传时间、Reject 引用和序号重置检查。
+- 文件与标准输入按相同的字节偏移报告错误。坏帧恢复区分 Data 中的嵌入帧和实际后续消息；缺少可靠边界时的限制见[协议行为说明](protocol-behavior.md)。
+- 可用 `moon test --target js --deny-warn` 运行 `edge_test.mbt`、`boundary_test.mbt` 等回归，再用 `python3 interop/capture.py` 检查文件、标准输入及截断恢复。其他目标与互操作命令见上文。
+
+## 0.1.1 发布时的测试日志摘录（非当前工作树）
 
 ```text
 moon test --target wasm --deny-warn

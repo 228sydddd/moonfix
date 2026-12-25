@@ -143,17 +143,17 @@ test "all sixteen FIX44 data pairs accept every octet and preserve the next fiel
 }
 
 ///|
-test "multiple pairs, empty payload, ordinary Length and delimiter-like bytes" {
+test "multiple pairs, NUL payload, ordinary Length and delimiter-like bytes" {
   let data = "\u{1}10=020\u{1}8=FIX.4.4\u{1}\u{0}\u{ff}\u{1}"
   let input = frame(
-    "35=A\u{1}383=512\u{1}95=0\u{1}96=\u{1}354=" +
+    "35=A\u{1}383=512\u{1}95=1\u{1}96=\u{0}\u{1}354=" +
     data.length().to_string() +
     "\u{1}355=" +
     data +
     "\u{1}95=3\u{1}96=\u{1}\u{1}\u{1}\u{1}141=N\u{1}",
   )
   let msg = @moonfix.parse_message(input).unwrap()
-  assert_eq(msg.fields[3].value, "")
+  assert_eq(msg.fields[3].value, "\u{0}")
   assert_eq(msg.fields[5].value, data)
   assert_eq(msg.fields[7].value, "\u{1}\u{1}\u{1}")
   assert_eq(@moonfix.encode_message(msg).unwrap(), input)

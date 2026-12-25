@@ -259,13 +259,14 @@ pub fn validate_dictionary(dictionary : Dictionary) -> Array[ValidationIssue] {
           ),
         )
       }
-      if !contains_int(group.member_tags, group.delimiter_tag) {
+      if group.member_tags.is_empty() ||
+        group.member_tags[0] != group.delimiter_tag {
         issues.push(
           validation_issue(
             InvalidDictionary,
             group.delimiter_tag,
             -1,
-            "group delimiter must be listed as a member",
+            "group delimiter must be its first member",
           ),
         )
       }
@@ -435,7 +436,7 @@ fn is_leap_year(year : Int32) -> Bool {
 ///|
 /// Validate FIX UTCTimestamp lexical form YYYYMMDD-HH:MM:SS[.sss...].
 fn is_utc_timestamp(value : String) -> Bool {
-  if value.length() < 17 || value.length() > 24 {
+  if value.length() < 17 || value.length() > 30 {
     return false
   }
   if value[8] != '-' || value[11] != ':' || value[14] != ':' {
@@ -471,6 +472,10 @@ fn is_utc_timestamp(value : String) -> Bool {
     30
   } else {
     31
+  }
+  // Check the possible UTC insertion window, not a historical IERS table.
+  if second == 60 && (hour != 23 || minute != 59 || day != days) {
+    return false
   }
   if day < 1 || day > days {
     return false
@@ -539,14 +544,18 @@ pub fn validate_message(
       ),
     )
   }
+  let seen : Map[Int32, Bool] = Map([])
   for i, field in message.fields {
+    let repeated = seen.contains(field.tag)
+    seen[field.tag] = true
     match find_field_definition(dictionary, field.tag) {
       None =>
         issues.push(
           validation_issue(UnknownTag, field.tag, i, "field tag is not defined"),
         )
       Some(field_def) => {
-        if field.value.length() == 0 && !field_def.allow_empty {
+        if field.value.length() == 0 &&
+          (!field_def.allow_empty || length_tag_for(field.tag) is Some(_)) {
           issues.push(
             validation_issue(
               EmptyValue,
@@ -577,9 +586,7 @@ pub fn validate_message(
             ),
           )
         }
-        if !field_def.repeatable &&
-          number_of_tag(message.fields, field.tag) > 1 &&
-          i > 0 {
+        if !field_def.repeatable && repeated && field.tag != 35 {
           issues.push(
             validation_issue(
               DuplicateField,
@@ -641,7 +648,11 @@ pub fn validate_message(
   }
   match message_def {
     Some(definition) => {
+      // Required members are scoped to entries, not the entire message.
       for tag in definition.required_tags {
+        if definition.groups.any(g => group_has_tag(g, tag)) {
+          continue
+        }
         if number_of_tag(message.fields, tag) == 0 {
           issues.push(
             validation_issue(
@@ -655,6 +666,7 @@ pub fn validate_message(
       }
       for field in dictionary.fields {
         if field.required &&
+          !definition.groups.any(g => group_has_tag(g, field.tag)) &&
           contains_int(definition.allowed_tags, field.tag) &&
           !contains_int(definition.required_tags, field.tag) &&
           number_of_tag(message.fields, field.tag) == 0 {
@@ -676,7 +688,30 @@ pub fn validate_message(
         }
         // parse_group already checks both the count tag's uniqueness and its value.
         match parse_group(message, group) {
-          Ok(_) => ()
+          Ok(parsed) =>
+            for tag in group.member_tags {
+              let required = contains_int(definition.required_tags, tag) ||
+                find_field_definition(dictionary, tag)
+                is Some({ required: true, .. })
+              if !required {
+                continue
+              }
+              for index, entry in parsed.entries {
+                if number_of_tag(entry.fields, tag) == 0 {
+                  issues.push(
+                    validation_issue(
+                      MissingRequiredField,
+                      tag,
+                      entry.first_field_index,
+                      "missing required member in group " +
+                      group.count_tag.to_string() +
+                      ", entry " +
+                      (index + 1).to_string(),
+                    ),
+                  )
+                }
+              }
+            }
           Err(error) =>
             issues.push(
               validation_issue(

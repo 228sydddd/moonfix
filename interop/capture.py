@@ -50,6 +50,28 @@ def test(path):
         rows = audit(bad + good, 1)
         assert [r['offset'] for r in rows if r['type'] == 'message'] == [len(bad)]
         assert any(r['type'] == 'finding' and r['offset'] < len(bad) for r in rows)
+    inner = frame(99)
+    nested = frame(2, b'95=%d\00196=' % len(inner) + inner + b'\001')
+    for damaged in [nested[:-4] + b'999\001', nested[:-5], nested[:-10], nested[:-14]]:
+        rows = audit(damaged + good, 1)
+        assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == [(1, len(damaged))]
+    padded = frame(1).split(b'\001', 2)[2][:-7].replace(b'34=1\001', b'34=0001\001').replace(b'141=N', b'141=Y')
+    prefix = b'8=FIX.4.4\0019=%d\001' % len(padded) + padded
+    reset = prefix + b'10=%03d\001' % (sum(prefix) % 256)
+    assert audit(frame(9) + reset + frame(2), 0)[1]['reset_seq_num'] is True
+    rows = audit(good + b'\r\nBAD' + frame(2), 1)
+    assert rows[-1]['offset'] == len(good) + 2
+    # Every possible truncated prefix, including cuts in 8=, 98= and Data.
+    record = frame(1, b'95=32\00196=' + b'AbC$' * 8 + b'\001')
+    data = bytearray()
+    expected = []
+    for cut in range(1, len(record)):
+        data.extend(record[:cut])
+        expected.append((len(data), cut))
+        data.extend(frame(cut) + b'\r\n')
+    rows = audit(data, 1)
+    assert [(r['offset'], r['seq_num']) for r in rows if r['type'] == 'message'] == expected
+    print('Recovered every truncated prefix:', len(expected))
     rows = audit(good + frame(3) + frame(2) + frame(0), 1)
     assert [r['code'] for r in rows[4:]] == ['sequence_gap', 'out_of_order_sequence', 'missing_sequence']
     rows = audit(frame(2147483647) + frame(2), 1)
