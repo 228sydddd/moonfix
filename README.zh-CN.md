@@ -25,12 +25,12 @@ MoonFIX 是使用 MoonBit 编写的经典 FIX 4.4 TagValue 协议库和离线 ca
 
 ## 边界与限制
 
-MoonFIX 不实现 Socket/TLS、交易场所连接、订单执行、FIXT 或 FIX 5.x、完整 Orchestra 编译器、分发字典、嵌套重复组、完整定时器/会话生命周期或二进制 SBE。0.1.5 对全部 16 对标准 Length/Data 按字节读取，负载内的 SOH 不分隔字段。CLI 对文件和标准输入均限制为 64 MiB。业务字典由调用方提供，项目不捆绑字典。已与 QuickFIX/J 双向验证两类消息，不等于全量认证；未经独立验证，不应接入真实交易链路。可观察行为见[协议行为说明](docs/protocol-behavior.md)。
+MoonFIX 不实现 Socket/TLS、交易场所连接、订单执行、FIXT 或 FIX 5.x、完整 Orchestra 编译器、分发字典、嵌套重复组、完整定时器/会话生命周期或二进制 SBE。0.2.0 对全部 16 对标准 Length/Data 按字节读取，负载内的 SOH 不分隔字段。CLI 对文件和标准输入均限制为 64 MiB。业务字典由调用方提供，项目不捆绑字典。已与 QuickFIX/J 双向验证两类消息，不等于全量认证；未经独立验证，不应接入真实交易链路。可观察行为见[协议行为说明](docs/protocol-behavior.md)。
 
 ## 安装与环境
 
 ```sh
-moon add 228sydddd/moonfix@0.1.5
+moon add 228sydddd/moonfix@0.2.0
 ```
 
 库在 `wasm`、`wasm-gc` 和 `js` 目标上检查。文件及标准输入 CLI 需要 Node.js 和 MoonBit JavaScript 目标；库无外部 MoonBit 运行时依赖。
@@ -73,7 +73,9 @@ fn main {
 
 运行 `moon run . --target js`，输出 `141=N; next=2`。示例只对已知样本使用 `unwrap`；不可信输入请匹配 `Err` 并查看 `offset` 和 `detail`。`data_fields` 根据原始字节数创建一对字段。直接传入不匹配的长度会报错，不会悄悄改写。
 
-调用方可按对端配置构造 `Dictionary` 交给 `validate_message`。`apply_inbound` 返回新状态及有序动作，不执行 I/O；活动会话可通过 `send_heartbeat`、`send_resend_request` 生成消息，每次用返回的新状态继续。 [API](pkg.generated.mbti) · [0.1.5: 字段表、复现、许可](docs/data-fields.md)
+调用方可按对端配置构造 `Dictionary` 交给 `validate_message`。`apply_inbound` 返回新状态及有序动作，不执行 I/O；活动会话可通过 `send_heartbeat`、`send_resend_request` 生成消息，每次用返回的新状态继续。 [API](pkg.generated.mbti) · [0.2.0: 字段表、复现、许可](docs/data-fields.md)
+
+对端提供完整的 CompID（49/56）后，回复会交换收发方向。模拟输入仍可同时省略两个标识。真实发送时间由调用方提供。同一会话只能有一个待确认的 `TestRequest`。**升级到 0.2.0：**直接构造 `SessionState` 时，未绑定的会话请补上 `outbound_comp_ids: None`，恢复已绑定会话时填写 `Some((本端标识, 对端标识))`。使用 `new_session_state` 无需改动。
 
 ## Capture CLI
 

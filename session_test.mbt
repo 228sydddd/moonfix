@@ -683,3 +683,161 @@ test "restored counters cannot generate an invalid recovery range or advance" {
   assert_eq(request.fields[3].value, "3")
   assert_eq(active.next_inbound_seq, 2)
 }
+
+///|
+test "only one TestRequest may be outstanding, including reused IDs" {
+  let first = @moonfix.start_test_request(live(), "A").unwrap().state
+  for id in ["A", "B"] {
+    assert_true(
+      @moonfix.start_test_request(first, id)
+      is Err({ kind: @moonfix.InvalidTransition, tag: 112, .. }),
+    )
+  }
+  let wrong = @moonfix.apply_inbound(first, heartbeat_message("2", Some("B"))).unwrap().state
+  assert_eq(wrong.pending_test_request, Some("A"))
+  assert_true(@moonfix.start_test_request(wrong, "B") is Err(_))
+  let ok = @moonfix.apply_inbound(wrong, heartbeat_message("3", Some("A"))).unwrap().state
+  assert_true(ok.pending_test_request is None)
+  let second = @moonfix.start_test_request(ok, "B").unwrap().state
+  assert_eq(second.next_outbound_seq, first.next_outbound_seq + 1)
+  assert_eq(second.pending_test_request, Some("B"))
+}
+
+///|
+fn addressed_logon(seq : String) -> @moonfix.Message {
+  let msg = logon_message(seq)
+  msg.fields.insert(1, { tag: 49, value: "CLIENT", })
+  msg.fields.insert(2, { tag: 56, value: "SERVER", })
+  msg
+}
+
+///|
+fn check_session_output(
+  actions : Array[@moonfix.SessionAction],
+  seq : Int32,
+  types : Array[String],
+) -> Unit raise {
+  let mut wire = ""
+  for action in actions {
+    if action is @moonfix.SendMessage(message) {
+      wire = wire + @moonfix.encode_message(message).unwrap()
+    }
+  }
+  let audit = @moonfix.audit_capture(wire)
+  assert_eq(audit.records.length(), types.length())
+  assert_true(audit.findings.is_empty())
+  for i, record in audit.records {
+    assert_eq(record.sender, "SERVER")
+    assert_eq(record.target, "CLIENT")
+    assert_eq(record.sequence_number, Some(seq + i))
+    assert_eq(record.message_type, types[i])
+  }
+}
+
+///|
+test "identified Logon routes every automatic and caller initiated response back to the same peer" {
+  let login = @moonfix.apply_inbound(waiting(), addressed_logon("1")).unwrap()
+  let req = @moonfix.message("FIX.4.4", [
+    { tag: 35, value: "1", },
+    { tag: 49, value: "CLIENT", },
+    { tag: 56, value: "SERVER", },
+    { tag: 34, value: "2", },
+    { tag: 112, value: "hello", },
+  ])
+  let echo = @moonfix.apply_inbound(login.state, req).unwrap()
+  let hb = @moonfix.send_heartbeat(echo.state).unwrap()
+  let probe = @moonfix.start_test_request(hb.state, "mine").unwrap()
+  let ask = @moonfix.send_resend_request(probe.state, 1, 0).unwrap()
+  let gap = @moonfix.apply_inbound(ask.state, heartbeat_message("7", None)).unwrap()
+  let bye = @moonfix.send_logout(gap.state).unwrap()
+  check_session_output(
+    [
+      ..login.actions,
+      ..echo.actions,
+      ..hb.actions,
+      ..probe.actions,
+      ..ask.actions,
+      ..gap.actions,
+      ..bye.actions,
+    ],
+    1,
+    ["A", "0", "0", "1", "2", "2", "5"],
+  )
+  let peer_bye = @moonfix.apply_inbound(
+    gap.state,
+    @moonfix.message("FIX.4.4", [
+      { tag: 35, value: "5", },
+      { tag: 34, value: "3", },
+    ]),
+  ).unwrap()
+  check_session_output(peer_bye.actions, 7, ["5"])
+  let high = @moonfix.apply_inbound(waiting(), addressed_logon("5")).unwrap()
+  check_session_output(high.actions, 1, ["A", "2"])
+  let reset = addressed_logon("1")
+  reset.fields.push({ tag: 141, value: "Y", })
+  check_session_output(
+    @moonfix.apply_inbound(
+      @moonfix.new_session_state("FIX.4.4", 8, 42).unwrap(),
+      reset,
+    ).unwrap().actions,
+    1,
+    ["A"],
+  )
+}
+
+///|
+test "incomplete, repeated or conflicting CompIDs cannot redirect replies or advance a session" {
+  for tag in [49, 56] {
+    let partial = logon_message("1")
+    partial.fields.push({ tag, value: "OTHER", })
+    assert_true(@moonfix.apply_inbound(waiting(), partial) is Err(_))
+    let repeated = addressed_logon("1")
+    repeated.fields.push({ tag, value: "OTHER", })
+    assert_true(@moonfix.apply_inbound(waiting(), repeated) is Err(_))
+  }
+  let s = @moonfix.apply_inbound(waiting(), addressed_logon("1")).unwrap().state
+  for seq in ["2", "9"] {
+    for (sender, target) in [("CLIENT", "OTHER"), ("OTHER", "SERVER")] {
+      let wrong = heartbeat_message(seq, None)
+      wrong.fields.push({ tag: 49, value: sender, })
+      wrong.fields.push({ tag: 56, value: target, })
+      assert_true(@moonfix.apply_inbound(s, wrong) is Err(_))
+    }
+  }
+  check_session_output(@moonfix.send_heartbeat(s).unwrap().actions, 2, ["0"])
+}
+
+///|
+test "only accepted packets bind a new address and restored routing must be encodable" {
+  let original = live()
+  let pkt = heartbeat_message("5", None)
+  pkt.fields.push({ tag: 49, value: "CLIENT", })
+  pkt.fields.push({ tag: 56, value: "SERVER", })
+  let missed = @moonfix.apply_inbound(original, pkt).unwrap()
+  assert_false(missed.accepted)
+  check_session_output(missed.actions, 2, ["2"])
+  assert_true(missed.state.outbound_comp_ids is None)
+  let next = heartbeat_message("2", None)
+  next.fields.push({ tag: 49, value: "CLIENT", })
+  next.fields.push({ tag: 56, value: "SERVER", })
+  let accepted = @moonfix.apply_inbound(missed.state, next).unwrap()
+  assert_eq(accepted.state.outbound_comp_ids, Some(("SERVER", "CLIENT")))
+  check_session_output(
+    @moonfix.send_heartbeat(accepted.state).unwrap().actions,
+    3,
+    ["0"],
+  )
+  for bad in ["", "a\u{1}b", "\u{100}"] {
+    for
+      state in [
+        { ..original, outbound_comp_ids: Some((bad, "CLIENT")), },
+        { ..original, outbound_comp_ids: Some(("SERVER", bad)), },
+        { ..original, pending_test_request: Some(bad), },
+      ] {
+      assert_true(@moonfix.send_heartbeat(state) is Err(_))
+      assert_true(
+        @moonfix.apply_inbound(state, heartbeat_message("2", None)) is Err(_),
+      )
+    }
+  }
+}

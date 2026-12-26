@@ -151,3 +151,29 @@ test "capture JSONL escapes user controlled identifiers" {
   assert_true(json.contains("BUY\\\"\\\\DESK"))
   assert_true(json.has_suffix("\n"))
 }
+
+///|
+test "recovery after damaged lines keeps binary fields opaque and resumes at the next real frame" {
+  let first = capture_test_message(1)
+  let last = capture_test_message(2)
+  let inner = capture_test_message(99)
+  let pair = "95=" + inner.length().to_string() + "\u{1}96=" + inner + "\u{1}"
+  for prefix in ["bad", "8=bad", "8=bad\u{1}", "58=cut", "8=A\u{1}9=bad"] {
+    for sep in ["\r", "\n", "\r\n", "\n\r\n"] {
+      let prior = first + prefix + sep + pair + "\r\n"
+      let audit = @moonfix.audit_capture(prior + last)
+      assert_eq(audit.records.length(), 2)
+      assert_eq(audit.records[0].sequence_number, Some(1))
+      assert_eq(audit.records[1].sequence_number, Some(2))
+      assert_eq(audit.records[1].byte_offset, prior.length())
+      assert_false(audit.findings.is_empty())
+      for finding in audit.findings {
+        assert_true(finding.code is @moonfix.CaptureFramingError)
+        assert_true(
+          finding.byte_offset >= first.length() &&
+          finding.byte_offset < prior.length(),
+        )
+      }
+    }
+  }
+}

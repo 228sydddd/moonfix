@@ -61,7 +61,8 @@ def test(path):
     expected = []
     for length, tag in PAIRS:
         pair = b'%d=%d\001%d=' % (length, len(inner), tag) + inner + b'\001'
-        for prefix in (b'', b'=FIX.4.4\0019=bad\00135=A\001', b'8=BAD\001X\001'):
+        for prefix in (b'', b'=FIX.4.4\0019=bad\00135=A\001', b'8=BAD\001X\001',
+                       b'bad\r', b'bad\n', b'bad\r\n', b'8=bad\r\n', b'8=bad\001\r\n'):
             fragments.extend(prefix + pair)
             seq = len(expected) + 1
             expected.append((seq, len(fragments)))

@@ -147,7 +147,17 @@ fn find_capture_start(
 // and only if its declared length, Data tag and final separator all agree.
 fn aligned_data_span(wire : String, start : Int32) -> (Int32, Int32)? {
   let limit = wire.length()
-  guard read_field_span(wire, start, limit) is Ok((tag, value, end)) else {
+  // Rejected Length headers must not rescan the rest of a corrupt capture
+  // for every line. Only the header is text; Data can contain CR and LF.
+  let mut stop = start
+  while stop < limit && wire[stop] != '\u{1}' {
+    if (wire[stop] < '0' || wire[stop] > '9') && wire[stop] != '=' {
+      return None
+    }
+    stop += 1
+  }
+  guard stop < limit else { return None }
+  guard read_field_span(wire, start, stop + 1) is Ok((tag, value, end)) else {
     return None
   }
   guard data_tag_for(tag) is Some(data) else { return None }
@@ -173,7 +183,12 @@ fn next_capture_start(
     if wire[cursor] == '8' && wire[cursor + 1] == '=' {
       return Some(cursor)
     }
-    if (cursor == start || wire[cursor - 1] == '\u{1}') &&
+    if (
+        cursor == start ||
+        wire[cursor - 1] == '\u{1}' ||
+        wire[cursor - 1] == '\r' ||
+        wire[cursor - 1] == '\n'
+      ) &&
       wire[cursor] >= '1' &&
       wire[cursor] <= '9' &&
       aligned_data_span(wire, cursor) is Some((first, last)) {
@@ -207,7 +222,11 @@ fn recovery_offset(
     return wire.length()
   }
   let mut sep = start + 2
+  let mut line_start = start
   while sep < wire.length() && wire[sep] != '\u{1}' {
+    if wire[sep] == '\r' || wire[sep] == '\n' {
+      line_start = sep + 1
+    }
     sep += 1
   }
   if sep == wire.length() {
@@ -216,7 +235,14 @@ fn recovery_offset(
   if crossing_frame(wire, start + 2, sep, limits, blocks) is Some(candidate) {
     return candidate
   }
-  let mut safe_offset = sep + 1
+  // The first SOH after an unterminated BeginString can actually belong
+  // to the Length header at the beginning of the next line.
+  let mut safe_offset = if line_start > start &&
+    aligned_data_span(wire, line_start) is Some(_) {
+    line_start
+  } else {
+    sep + 1
+  }
   let mut cursor = safe_offset
   let mut previous_tag = 8
   while cursor < limit {

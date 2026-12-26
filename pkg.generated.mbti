@@ -194,6 +194,7 @@ pub(all) struct SessionState {
   next_outbound_seq : Int32
   heartbeat_seconds : Int32
   pending_test_request : String?
+  outbound_comp_ids : (String, String)?
 }
 
 pub(all) enum SessionStatus {

@@ -30,7 +30,7 @@ MoonFIX does not implement sockets/TLS, venue connectivity, order execution, FIX
 ## Install
 
 ```sh
-moon add 228sydddd/moonfix@0.1.5
+moon add 228sydddd/moonfix@0.2.0
 ```
 
 The library is checked on `wasm`, `wasm-gc`, and `js`. The file CLI requires Node.js and the MoonBit JavaScript target. The library has no external MoonBit runtime dependency.
@@ -73,7 +73,9 @@ fn main {
 
 Run `moon run . --target js` and expect `141=N; next=2`. The example unwraps known fixtures only. For untrusted input, handle `Err` and inspect `offset` and `detail`. `data_fields` derives the length from bytes; the encoder rejects inconsistent manual lengths.
 
-Use a peer-specific `Dictionary` with `validate_message`. `apply_inbound` returns new state and ordered actions without I/O. For `send_heartbeat` and `send_resend_request`, carry the returned state forward. [API](pkg.generated.mbti) · [0.1.5: field matrix, test log and licensing](docs/data-fields.md)
+Use a peer-specific `Dictionary` with `validate_message`. `apply_inbound` returns new state and ordered actions without I/O. For `send_heartbeat` and `send_resend_request`, carry the returned state forward. [API](pkg.generated.mbti) · [0.2.0: field matrix, test log and licensing](docs/data-fields.md)
+
+When the peer supplies both CompIDs (49/56), replies use the reverse direction. Omitting both remains valid for unaddressed simulations. The caller supplies any real sending time. Only one `TestRequest` can be pending. **Upgrading to 0.2.0:** if you build `SessionState` directly, add `outbound_comp_ids: None` for an unbound session or restore `Some((local_id, peer_id))`. `new_session_state` needs no changes.
 
 ## Capture CLI
 

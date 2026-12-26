@@ -14,6 +14,8 @@ pub(all) struct SessionState {
   next_outbound_seq : Int32
   heartbeat_seconds : Int32
   pending_test_request : String?
+  // (local, peer) in the order used for outbound SenderCompID/TargetCompID.
+  outbound_comp_ids : (String, String)?
 }
 
 ///|
@@ -75,6 +77,7 @@ pub fn new_session_state(
     next_outbound_seq,
     heartbeat_seconds: 0,
     pending_test_request: None,
+    outbound_comp_ids: None,
   })
 }
 
@@ -91,6 +94,11 @@ pub fn start_test_request(
         112,
         "TestRequest needs an active session and a nonempty ID",
       ),
+    )
+  }
+  if state.pending_test_request is Some(_) {
+    return Err(
+      session_error(InvalidTransition, 112, "a TestRequest is already pending"),
     )
   }
   let (request, next_outbound) = match
@@ -269,7 +277,7 @@ fn with_sequences(
   pending : String?,
 ) -> SessionState {
   {
-    begin_string: state.begin_string,
+    ..state,
     status,
     next_inbound_seq: inbound,
     next_outbound_seq: outbound,
@@ -298,6 +306,22 @@ fn session_header_error(state : SessionState) -> SessionError? {
       session_error(InvalidSessionField, 8, "invalid session BeginString"),
     )
   }
+  if state.outbound_comp_ids is Some((local_id, peer)) {
+    if wire_value_error({ tag: 49, value: local_id, }) is Some(_) {
+      return Some(
+        session_error(InvalidSessionField, 49, "invalid local CompID"),
+      )
+    }
+    if wire_value_error({ tag: 56, value: peer, }) is Some(_) {
+      return Some(session_error(InvalidSessionField, 56, "invalid peer CompID"))
+    }
+  }
+  if state.pending_test_request is Some(id) &&
+    wire_value_error({ tag: 112, value: id, }) is Some(_) {
+    return Some(
+      session_error(InvalidSessionField, 112, "invalid pending TestReqID"),
+    )
+  }
   None
 }
 
@@ -315,10 +339,12 @@ fn outgoing(
       session_error(InvalidSessionField, 34, "outbound sequence exhausted"),
     )
   }
-  let fields : Array[Field] = [
-    { tag: 35, value: msg_type, },
-    { tag: 34, value: state.next_outbound_seq.to_string(), },
-  ]
+  let fields : Array[Field] = [{ tag: 35, value: msg_type, }]
+  if state.outbound_comp_ids is Some((local_id, peer)) {
+    fields.push({ tag: 49, value: local_id, })
+    fields.push({ tag: 56, value: peer, })
+  }
+  fields.push({ tag: 34, value: state.next_outbound_seq.to_string(), })
   for field in extra {
     fields.push(field)
   }
@@ -467,7 +493,7 @@ pub fn apply_inbound(
     None =>
       return Err(session_error(MissingSessionField, 35, "MsgType is missing"))
   }
-  let control_tags : Array[Int32] = [43, 52, 122]
+  let control_tags : Array[Int32] = [43, 49, 52, 56, 122]
   match msg_type {
     "A" => {
       control_tags.push(98)
@@ -497,6 +523,32 @@ pub fn apply_inbound(
         ),
       )
     }
+  }
+  // Keep minimal, unaddressed simulations usable. Only an accepted input
+  // may bind a session; an out-of-order message can still receive a reply.
+  let original = state
+  let state = match (session_field(input, 49), session_field(input, 56)) {
+    (None, None) => original
+    (None, Some(_)) =>
+      return Err(session_error(MissingSessionField, 49, "missing SenderCompID"))
+    (Some(_), None) =>
+      return Err(session_error(MissingSessionField, 56, "missing TargetCompID"))
+    (Some(sender), Some(target)) =>
+      if original.outbound_comp_ids is Some((local_id, peer)) {
+        if sender != peer {
+          return Err(
+            session_error(InvalidSessionField, 49, "unexpected SenderCompID"),
+          )
+        }
+        if target != local_id {
+          return Err(
+            session_error(InvalidSessionField, 56, "unexpected TargetCompID"),
+          )
+        }
+        original
+      } else {
+        { ..original, outbound_comp_ids: Some((target, sender)), }
+      }
   }
   let seq = match session_int(input, 34) {
     Some(value) if value > 0 => value
@@ -634,7 +686,7 @@ pub fn apply_inbound(
     let possible_duplicate = session_field(input, 43) == Some("Y")
     let original_time_present = session_field(input, 122) is Some(_)
     if possible_duplicate && original_time_present {
-      return Ok(session_transition(state, false, [DuplicateIgnored(seq)]))
+      return Ok(session_transition(original, false, [DuplicateIgnored(seq)]))
     }
     return Err(
       session_error(
@@ -654,14 +706,7 @@ pub fn apply_inbound(
       Ok(pair) => pair
       Err(e) => return Err(e)
     }
-    let next = with_sequences(
-      state,
-      state.next_inbound_seq,
-      next_outbound,
-      state.status,
-      state.heartbeat_seconds,
-      state.pending_test_request,
-    )
+    let next = { ..original, next_outbound_seq: next_outbound, }
     return Ok(session_transition(next, false, [SendMessage(request)]))
   }
   if seq == 2_147_483_647 {
