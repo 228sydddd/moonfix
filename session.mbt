@@ -433,8 +433,46 @@ fn reset_target(
 }
 
 ///|
+fn requested_range(input : Message) -> Result[SessionAction, SessionError] {
+  let begin_seq = match session_int(input, 7) {
+    Some(value) if value > 0 => value
+    _ =>
+      return Err(
+        session_error(
+          InvalidSessionField,
+          7,
+          "ResendRequest BeginSeqNo must be positive",
+        ),
+      )
+  }
+  let end_seq = match session_int(input, 16) {
+    Some(value) => value
+    None =>
+      return Err(
+        session_error(
+          MissingSessionField,
+          16,
+          "ResendRequest EndSeqNo is required",
+        ),
+      )
+  }
+  if end_seq != 0 && end_seq < begin_seq {
+    return Err(
+      session_error(
+        InvalidSessionField,
+        16,
+        "EndSeqNo must be zero or at least BeginSeqNo",
+      ),
+    )
+  }
+  Ok(ResendRequested(begin_seq, end_seq))
+}
+
+///|
 /// Apply one inbound FIX message and return its deterministic state transition.
-/// A sequence gap emits a ResendRequest and leaves the inbound sequence unchanged.
+/// A sequence gap leaves inbound unchanged. Run actions in order even if not
+/// accepted. Retain ordinary high inputs for resubmission after filling the gap;
+/// a high ResendRequest has already been serviced and must not be resubmitted.
 pub fn apply_inbound(
   state : SessionState,
   input : Message,
@@ -619,12 +657,24 @@ pub fn apply_inbound(
       ),
     )
   }
-  if msg_type == "A" && state.status is Active {
+  // FIX Session Layer 4.8.7: a retransmitted control message can occupy
+  // a sequence number but cannot start/stop the session or answer a probe.
+  // Reject and application messages can be retransmitted. SequenceReset
+  // has its own recovery semantics, including Reset with PossDupFlag=Y.
+  let replay = session_field(input, 43) == Some("Y")
+  let sequence_only = match msg_type {
+    "0" | "1" | "2" | "5" | "A" => replay
+    _ => false
+  }
+  if sequence_only && state.status is AwaitingLogon {
+    return Ok(session_transition(original, false, [DuplicateIgnored(seq)]))
+  }
+  if msg_type == "A" && !sequence_only && state.status is Active {
     return Err(
       session_error(InvalidTransition, 35, "Logon is already complete"),
     )
   }
-  let reset_logon = if msg_type == "A" {
+  let reset_logon = if msg_type == "A" && !sequence_only {
     let reset_count = number_of_tag(input.fields, 141)
     if reset_count > 1 {
       return Err(
@@ -666,6 +716,19 @@ pub fn apply_inbound(
       Ok(mode) => mode
       Err(e) => return Err(e)
     }
+    // A response to a later, overlapping request can start in an already
+    // filled prefix. Only its as-yet-uncovered suffix may advance the cursor.
+    if gap_fill && replay && seq < state.next_inbound_seq {
+      let target = match reset_target(input, seq) {
+        Ok(value) => value
+        Err(e) => return Err(e)
+      }
+      if target <= state.next_inbound_seq {
+        return Ok(session_transition(original, false, [DuplicateIgnored(seq)]))
+      }
+      let next = { ..state, next_inbound_seq: target, }
+      return Ok(session_transition(next, true, [SequenceAdvanced(target)]))
+    }
     if !gap_fill {
       let new_seq = match reset_target(input, state.next_inbound_seq) {
         Ok(n) => n
@@ -683,9 +746,7 @@ pub fn apply_inbound(
     }
   }
   if !reset_logon && seq < state.next_inbound_seq {
-    let possible_duplicate = session_field(input, 43) == Some("Y")
-    let original_time_present = session_field(input, 122) is Some(_)
-    if possible_duplicate && original_time_present {
+    if replay {
       return Ok(session_transition(original, false, [DuplicateIgnored(seq)]))
     }
     return Err(
@@ -697,22 +758,40 @@ pub fn apply_inbound(
     )
   }
   let gap = !reset_logon && seq > state.next_inbound_seq
-  if gap && msg_type != "A" {
+  if gap && (msg_type != "A" || sequence_only) {
+    let actions : Array[SessionAction] = []
+    // FIX Session Layer 4.8.8: service crossed requests first. Recover
+    // through the peer's latest output, including its already handled
+    // request, so neither side has to execute that request twice.
+    let end_seq = if msg_type == "2" && !sequence_only {
+      match requested_range(input) {
+        Ok(action) => actions.push(action)
+        Err(e) => return Err(e)
+      }
+      0
+    } else {
+      seq - 1
+    }
     let (request, next_outbound) = match
       outgoing(state, "2", [
         { tag: 7, value: state.next_inbound_seq.to_string(), },
-        { tag: 16, value: (seq - 1).to_string(), },
+        { tag: 16, value: end_seq.to_string(), },
       ]) {
       Ok(pair) => pair
       Err(e) => return Err(e)
     }
     let next = { ..original, next_outbound_seq: next_outbound, }
-    return Ok(session_transition(next, false, [SendMessage(request)]))
+    actions.push(SendMessage(request))
+    return Ok(session_transition(next, false, actions))
   }
   if seq == 2_147_483_647 {
     return Err(
       session_error(InvalidSessionField, 34, "inbound sequence exhausted"),
     )
+  }
+  if sequence_only {
+    let next = { ..original, next_inbound_seq: seq + 1, }
+    return Ok(session_transition(next, true, []))
   }
   let next_inbound = if reset_logon {
     2
@@ -880,36 +959,9 @@ pub fn apply_inbound(
       Ok(session_transition(next, true, [reply]))
     }
     "2" => {
-      let begin_seq = match session_int(input, 7) {
-        Some(value) if value > 0 => value
-        _ =>
-          return Err(
-            session_error(
-              InvalidSessionField,
-              7,
-              "ResendRequest BeginSeqNo must be positive",
-            ),
-          )
-      }
-      let end_seq = match session_int(input, 16) {
-        Some(value) => value
-        None =>
-          return Err(
-            session_error(
-              MissingSessionField,
-              16,
-              "ResendRequest EndSeqNo is required",
-            ),
-          )
-      }
-      if end_seq != 0 && end_seq < begin_seq {
-        return Err(
-          session_error(
-            InvalidSessionField,
-            16,
-            "EndSeqNo must be zero or at least BeginSeqNo",
-          ),
-        )
+      let action = match requested_range(input) {
+        Ok(action) => action
+        Err(e) => return Err(e)
       }
       let next = with_sequences(
         state,
@@ -919,7 +971,7 @@ pub fn apply_inbound(
         state.heartbeat_seconds,
         state.pending_test_request,
       )
-      Ok(session_transition(next, true, [ResendRequested(begin_seq, end_seq)]))
+      Ok(session_transition(next, true, [action]))
     }
     "4" => {
       let new_seq = match reset_target(input, state.next_inbound_seq) {

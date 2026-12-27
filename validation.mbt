@@ -920,12 +920,10 @@ pub fn validate_message(
         }
       }
       for group in definition.groups {
-        if !message.fields.any(f => {
-            f.tag == group.count_tag || group_has_tag(group, f.tag)
-          }) {
+        let has_count = seen.contains(group.count_tag)
+        if !has_count && !group.member_tags.any(tag => seen.contains(tag)) {
           continue
         }
-        // parse_group already checks both the count tag's uniqueness and its value.
         match parse_group(message, group) {
           Ok(parsed) =>
             for tag in group.member_tags {
@@ -956,7 +954,12 @@ pub fn validate_message(
               validation_issue(
                 InvalidGroup,
                 group.count_tag,
-                error.offset,
+                // A missing count has no field; offset 0 can also be a real index.
+                if has_count {
+                  error.offset
+                } else {
+                  -1
+                },
                 error.detail,
               ),
             )

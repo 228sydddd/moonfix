@@ -20,11 +20,17 @@ Dictionary 由调用方构造，MoonFIX 不随包分发交易场所字典。vali
 
 parse_group 使用调用方提供的 count tag、delimiter、成员顺序和最大条目数，要求 count 唯一且为正，delimiter 是成员列表首项，实际成员范围与声明条目数一致，返回各条目字段及组后首个字段下标。组内必填项逐条检查；可选组不出现时不要求其成员。单例字段从第二次出现开始报重复。当前组模型不支持嵌套递归组。
 
+组计数的位置按 `Message.fields` 从 0 计。只有成员却没有计数时（如 `[35, 448]`），`validate_message` 报 `InvalidGroup`，`tag=453`、`field_index=-1`，表示整条消息缺少该字段。底层 `parse_group` 为兼容原调用方，此时仍返回 `InvalidGroupCount`、`offset=0`。计数重复时，两者都指向第二个计数字段，例如 `[35, 453, 448, 453, 448]` 中的下标 `3`。
+
 ## 会话 reducer
 
 apply_inbound 是确定性状态转换：输入旧 SessionState 与一条消息，结果是新状态及有序 SessionAction。它不执行 socket I/O、等待或定时器。Logon 要求唯一的 `EncryptMethod(98)=0` 和有效 `HeartBtInt(108)`；其他加密方式不受支持。Logon 的 `ResetSeqNumFlag(141)` 只能出现一次且值为 `Y` 或 `N`；`Y` 要求入站序号为 1，在接收端回复中确认该标志，重置双方计数后以序号 1 完成请求和应答，下一入站和出站序号均为 2。SequenceReset 的 GapFill 模式（`123=Y`）遵守普通入站序号顺序；Reset 模式（`123=N` 或省略）忽略 `MsgSeqNum` 的会话顺序判定，但要求 `NewSeqNo` 大于当前期望序号并推进状态。该 reducer 不实现完整交易生命周期。
 
-从公开结构恢复的会话也必须有合法的 BeginString 和双向正序号，否则入站与发送均返回错误。入站在执行跳号、重置或递交动作前检查消息能否编码，包括手工构造消息的字段顺序、非空值及 Length/Data 配对。此检查不替代业务字典校验。登录前不处理其他消息的跳号。首条合法 Logon 序号过高时，先应答 Logon，再请求从原期望值至该序号（含）的恢复，保留入站期望值等待补齐。已激活时拒绝第二次 Logon。Reject 要求一个正整数 `RefSeqNum(45)`。出站动作在返回新状态前验证可编码性。
+从公开结构恢复的会话也必须有合法的 BeginString 和双向正序号，否则入站与发送均返回错误。入站在执行跳号、重置或递交动作前检查消息能否编码，包括手工构造消息的字段顺序、非空值及 Length/Data 配对。此检查不替代业务字典校验。登录前不处理其他消息的跳号。首条合法 Logon 序号过高时，先应答 Logon，再请求从原期望值至该序号（含）的恢复，保留入站期望值等待补齐。已激活时拒绝第二次非重放 Logon。Reject 要求一个正整数 `RefSeqNum(45)`。出站动作在返回新状态前验证可编码性。
+
+即使 `accepted=false` 也要保存新状态并按顺序执行动作。普通高序号消息由调用方暂存，待缺口补齐且轮到该序号时再提交；如已被补发或 GapFill 覆盖则丢弃。非重放的高序号 ResendRequest 是例外：先处理 `ResendRequested`，再发送本端开放范围的补缺请求（`16=0`），不要重新提交已处理的请求。重叠的重放 GapFill 仅推进尚未覆盖的连续后缀；完全重复的范围不推进。
+
+`43=Y` 的 Logon、Logout、Heartbeat、TestRequest、ResendRequest 在活动会话中仅按序号处理，正好轮到该序号时只递增下一入站序号，不建立绑定，不执行控制动作。登录前重放的 Logon 不建立会话。Reject、业务消息和 SequenceReset 仍按各自语义处理。
 
 `43=Y` 要求有效的 `OrigSendingTime(122)`。若提供 `SendingTime(52)`，必须唯一且有效，不能早于原始时间。时间比较保留至 12 位小数，短精度补零，非标准精度需双方约定。闰秒仅检查月末 UTC 23:59 的时间窗口，不校对历史闰秒表。
 
@@ -34,7 +40,7 @@ apply_inbound 是确定性状态转换：输入旧 SessionState 与一条消息�
 
 ## Capture 审计与 CLI
 
-`audit_capture` 从字节串 capture 中恢复消息边界；允许消息间 CR/LF，遇损坏数据尝试向后重同步，并报告 framing 错误及可识别的序号缺口、重复和乱序。仅当 `35=A`、`141=Y` 且 `34=1` 同时成立时，capture 审计才把该 Logon 识别为方向性序号基线重置；消息记录在 JSONL 中以 `reset_seq_num` 标记。JSONL 的每行是 message 或 finding 对象。
+`audit_capture` 从字节串 capture 中恢复消息边界；允许消息间 CR/LF，遇损坏数据尝试向后重同步，并报告 framing 错误及可识别的序号缺口、重复和乱序。仅当 `35=A`、`141=Y`、`34=1` 且 `43` 缺省或唯一为 `N` 时，capture 审计才把该 Logon 识别为方向性序号基线重置；消息记录在 JSONL 中以 `reset_seq_num` 标记。JSONL 的每行是 message 或 finding 对象。
 
 审计按 BeginString、SenderCompID 和 TargetCompID 区分方向，标识缺失或重复的消息不推进序号。重置登录按数字判断序号（`0001` 与 `1` 相同）。正常 GapFill 与 Reset 都按 `NewSeqNo(36)` 设置下一期望值，Reset 忽略当前帧序号的相对高低。无效的重置目标不改变基线。损坏数据前的 CR/LF 不计入错误区段。
 

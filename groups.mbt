@@ -9,18 +9,10 @@ fn group_has_tag(definition : GroupDefinition, tag : Int32) -> Bool {
 }
 
 ///|
-fn group_count_index(message : Message, tag : Int32) -> Int32? {
-  for index, field in message.fields {
-    if field.tag == tag {
-      return Some(index)
-    }
-  }
-  None
-}
-
-///|
 /// Parse a flat FIX repeating group while preserving every field's wire order.
 /// The parser consumes only fields named by the group definition.
+/// A repeated count reports the second field's zero-based index in `offset`.
+/// A missing count retains offset 0; `validate_message` reports it at -1.
 pub fn parse_group(
   message : Message,
   definition : GroupDefinition,
@@ -53,21 +45,25 @@ pub fn parse_group(
       }
     }
   }
-  if number_of_tag(message.fields, definition.count_tag) != 1 {
-    return Err(
-      codec_error(
-        InvalidGroupCount,
-        0,
-        "group count field must occur exactly once",
-      ),
-    )
+  let mut count_index = -1
+  for index, field in message.fields {
+    if field.tag == definition.count_tag {
+      if count_index >= 0 {
+        return Err(
+          codec_error(
+            InvalidGroupCount,
+            index,
+            "group count field must occur exactly once",
+          ),
+        )
+      }
+      count_index = index
+    }
   }
-  let count_index = match group_count_index(message, definition.count_tag) {
-    Some(index) => index
-    None =>
-      return Err(
-        codec_error(InvalidGroupCount, 0, "group count field is missing"),
-      )
+  if count_index < 0 {
+    return Err(
+      codec_error(InvalidGroupCount, 0, "group count field is missing"),
+    )
   }
   let count = match
     parse_decimal(message.fields[count_index].value, count_index) {

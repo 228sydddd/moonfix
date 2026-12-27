@@ -177,3 +177,49 @@ test "recovery after damaged lines keeps binary fields opaque and resumes at the
     }
   }
 }
+
+///|
+test "replayed Logon and ambiguous flags never reset the audit direction" {
+  let base = capture_test_message(1) + capture_test_message(2)
+  for flags in [["Y"], ["N", "N"], ["Y", "N"], ["invalid"], ["N"]] {
+    let fields : Array[@moonfix.Field] = [{ tag: 141, value: "Y", }]
+    for v in flags {
+      fields.push({ tag: 43, value: v, })
+    }
+    if flags[0] == "Y" {
+      fields.push({ tag: 122, value: "20261201-01:02:00", })
+    }
+    let wire = base + capture_test_message(1, message_type="A", extra=fields)
+    if flags is ["N"] {
+      let clean = @moonfix.audit_capture(wire + capture_test_message(2))
+      assert_true(clean.records[2].reset_sequence_numbers)
+      assert_true(clean.findings.is_empty())
+      continue
+    }
+    let audit = @moonfix.audit_capture(wire + capture_test_message(3))
+    assert_false(audit.records[2].reset_sequence_numbers)
+    assert_eq(audit.findings.length(), 1)
+    assert_eq(audit.findings[0].actual_sequence, Some(1))
+    if flags is ["Y"] {
+      assert_true(audit.findings[0].code is @moonfix.CaptureDuplicateSequence)
+    }
+    let late = @moonfix.audit_capture(wire + capture_test_message(2))
+    assert_eq(late.findings.length(), 2)
+    assert_true(late.findings[1].code is @moonfix.CaptureOutOfOrderSequence)
+  }
+}
+
+///|
+test "overlapping replayed GapFill reports duplicate start and preserves the new high water mark" {
+  let wire = capture_test_message(4) +
+    capture_test_message(3, message_type="4", extra=[
+      { tag: 43, value: "Y", },
+      { tag: 122, value: "20261201-01:02:00", },
+      { tag: 123, value: "Y", },
+      { tag: 36, value: "8", },
+    ]) +
+    capture_test_message(8)
+  let audit = @moonfix.audit_capture(wire)
+  assert_eq(audit.findings.length(), 1)
+  assert_true(audit.findings[0].code is @moonfix.CaptureDuplicateSequence)
+}

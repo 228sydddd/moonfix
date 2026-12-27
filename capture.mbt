@@ -119,7 +119,11 @@ fn capture_record(
     possible_duplicate: capture_unique_field(message, 43) == Some("Y"),
     reset_sequence_numbers: capture_unique_field(message, 35) == Some("A") &&
     capture_unique_field(message, 141) == Some("Y") &&
-    seq == Some(1),
+    seq == Some(1) &&
+    (
+      number_of_tag(message.fields, 43) == 0 ||
+      capture_unique_field(message, 43) == Some("N")
+    ),
     sender: capture_unique_field(message, 49).unwrap_or(""),
     target: capture_unique_field(message, 56).unwrap_or(""),
   }
@@ -610,7 +614,18 @@ fn append_record_findings(
           }
       }
       if state.next_expected is None ||
-        (state.next_expected is Some(value) && actual >= value) {
+        (
+          state.next_expected is Some(value) &&
+          (
+            actual >= value ||
+            (
+              record.possible_duplicate &&
+              record.message_type == "4" &&
+              next_number is Some(n) &&
+              n > value
+            )
+          )
+        ) {
         sequence_states[key] = {
           exhausted: next_number is None,
           next_expected: next_number,
