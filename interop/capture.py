@@ -71,6 +71,15 @@ def test(path):
     assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == expected
     assert len(rows) > len(expected)
     assert all(r['code'] == 'framing_error' for r in rows[len(expected):])
+    # Force loose recovery before a truncated pair. A complete frame quoted
+    # in Data is not a message, but a real successor can cross its boundary.
+    for length, tag in PAIRS:
+        cut = b'8=FIX.4.4\0019=200\00135=5\001347=\001%d=%d\001%d=' % (length, len(inner) + 13, tag) + inner
+        for tail in (b'', frame(2)):
+            rows = audit(good + cut + tail, 1)
+            expected = [(1, 0)] + ([(2, len(good) + len(cut))] if tail else [])
+            assert [(r['seq_num'], r['offset']) for r in rows if r['type'] == 'message'] == expected
+            assert [r['code'] for r in rows if r['type'] == 'finding'] == ['framing_error']
     # Many invalid envelopes point to one shared checksum. Checking each
     # complete suffix separately would make even a 210 KB capture stall.
     k = 11000

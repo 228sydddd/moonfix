@@ -460,9 +460,11 @@ test "send_resend_request rejects invalid ranges and inactive sessions" {
     Ok(_) => fail("BeginSeqNo must be positive")
     Err(error) => assert_eq(error.tag, 7)
   }
-  match @moonfix.send_resend_request(active, 5, 4) {
-    Ok(_) => fail("EndSeqNo cannot precede BeginSeqNo")
-    Err(error) => assert_eq(error.tag, 7)
+  for end_seq in [-1, 4] {
+    assert_true(
+      @moonfix.send_resend_request(active, 5, end_seq)
+      is Err({ kind: @moonfix.InvalidSessionField, tag: 16, .. }),
+    )
   }
 }
 

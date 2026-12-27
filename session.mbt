@@ -172,14 +172,8 @@ pub fn send_resend_request(
       ),
     )
   }
-  if begin_sequence <= 0 || (end_sequence != 0 && end_sequence < begin_sequence) {
-    return Err(
-      session_error(
-        InvalidSessionField,
-        7,
-        "resend range needs a positive begin and zero or nondecreasing end",
-      ),
-    )
+  if resend_range_error(begin_sequence, end_sequence) is Some(error) {
+    return Err(error)
   }
   let (action, next_outbound) = match
     make_send_action(state, "2", [
@@ -433,37 +427,54 @@ fn reset_target(
 }
 
 ///|
-fn requested_range(input : Message) -> Result[SessionAction, SessionError] {
-  let begin_seq = match session_int(input, 7) {
-    Some(value) if value > 0 => value
-    _ =>
-      return Err(
-        session_error(
-          InvalidSessionField,
-          7,
-          "ResendRequest BeginSeqNo must be positive",
-        ),
-      )
-  }
-  let end_seq = match session_int(input, 16) {
-    Some(value) => value
-    None =>
-      return Err(
-        session_error(
-          MissingSessionField,
-          16,
-          "ResendRequest EndSeqNo is required",
-        ),
-      )
+fn resend_range_error(begin_seq : Int32, end_seq : Int32) -> SessionError? {
+  if begin_seq <= 0 {
+    return Some(
+      session_error(InvalidSessionField, 7, "BeginSeqNo must be positive"),
+    )
   }
   if end_seq != 0 && end_seq < begin_seq {
-    return Err(
+    return Some(
       session_error(
         InvalidSessionField,
         16,
         "EndSeqNo must be zero or at least BeginSeqNo",
       ),
     )
+  }
+  None
+}
+
+///|
+fn resend_number(input : Message, tag : Int32) -> Result[Int32, SessionError] {
+  let name = if tag == 7 { "BeginSeqNo" } else { "EndSeqNo" }
+  guard session_field(input, tag) is Some(value) else {
+    return Err(session_error(MissingSessionField, tag, name + " is required"))
+  }
+  guard parse_length(value) is Some(n) else {
+    return Err(
+      session_error(
+        InvalidSessionField,
+        tag,
+        name + " must be a nonnegative integer",
+      ),
+    )
+  }
+  Ok(n)
+}
+
+///|
+fn requested_range(input : Message) -> Result[SessionAction, SessionError] {
+  let begin_seq = match resend_number(input, 7) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let end_seq = match resend_number(input, 16) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  if resend_range_error(begin_seq, end_seq) is Some(error) {
+    return Err(error)
   }
   Ok(ResendRequested(begin_seq, end_seq))
 }

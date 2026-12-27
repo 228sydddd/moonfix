@@ -138,6 +138,54 @@ test "EOF inside Data does not expose a complete embedded frame" {
 }
 
 ///|
+test "a malformed field before truncated Data cannot expose an embedded frame" {
+  let first = capture_test_message(7)
+  let inner = capture_test_message(99)
+  let next = capture_test_message(8)
+  let trace = "trace: " + inner + "\r\nmore"
+  let broken = "8=FIX.4.4\u{1}9=200\u{1}35=5\u{1}347=\u{1}354="
+  for missing in [0, 1, 13] {
+    let fragment = broken +
+      (trace.length() + missing).to_string() +
+      "\u{1}355=" +
+      trace
+    let audit = @moonfix.audit_capture(first + fragment)
+    assert_true(audit.records is [{ sequence_number: Some(7), .. }])
+    assert_true(audit.findings is [{ code: @moonfix.CaptureFramingError, .. }])
+    assert_eq(audit.bytes_consumed, first.length())
+    assert_eq(audit.trailing_bytes, fragment.length())
+    // Unlike the quoted frame, this one ends outside the declared payload.
+    let restored = @moonfix.audit_capture(first + fragment + next)
+    assert_true(
+      restored.records
+      is [{ sequence_number: Some(7), .. }, { sequence_number: Some(8), .. }],
+    )
+    assert_eq(
+      restored.records[1].byte_offset,
+      first.length() + fragment.length(),
+    )
+    assert_true(
+      restored.findings is [{ code: @moonfix.CaptureFramingError, .. }],
+    )
+  }
+}
+
+///|
+test "only a matching positive Length and Data header can shield bytes at EOF" {
+  let next = capture_test_message(8)
+  for
+    bad in [
+      "95=0\u{1}96=", "95=2147483648\u{1}96=", "95=200\u{1}355=", "x95=200\u{1}96=",
+    ] {
+    let audit = @moonfix.audit_capture(bad + next)
+    assert_true(audit.records is [{ sequence_number: Some(8), .. }])
+    assert_eq(audit.records[0].byte_offset, bad.length())
+  }
+  let cut = "bad\r\n95=2147483647\u{1}96=" + next
+  assert_true(@moonfix.audit_capture(cut).records.is_empty())
+}
+
+///|
 test "capture discards an oversized envelope even when the limit bisects its header" {
   let inner = capture_test_message(99)
   let next = capture_test_message(2)

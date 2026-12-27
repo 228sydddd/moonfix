@@ -146,9 +146,30 @@ fn find_capture_start(
 }
 
 ///|
-// Loss of the initial 8= must not promote an embedded message into a
-// sequence baseline. Trust a pair in loose bytes only at a field boundary
-// and only if its declared length, Data tag and final separator all agree.
+// During recovery only, a positive Length and the exact paired Data header
+// delimit opaque bytes even if the capture stops before the final SOH.
+// Clamp before adding: an untrusted length may be Int32::max_value.
+fn recovery_data_span(
+  wire : String,
+  data : Int32,
+  value : Int32,
+  end : Int32,
+) -> (Int32, Int32)? {
+  guard parse_decimal(wire, value, from=value, until=end) is Ok(n) && n > 0 else {
+    return None
+  }
+  let start = end + 1
+  let header = data.to_string() + "="
+  guard header.length() <= wire.length() - start &&
+    wire[start:start + header.length()].to_owned() == header else {
+    return None
+  }
+  let first = start + header.length()
+  Some((first, first + Int32::min(n, wire.length() - first)))
+}
+
+///|
+// After a damaged field, recognize a new pair only at a field boundary.
 fn aligned_data_span(wire : String, start : Int32) -> (Int32, Int32)? {
   let limit = wire.length()
   // Rejected Length headers must not rescan the rest of a corrupt capture
@@ -165,14 +186,7 @@ fn aligned_data_span(wire : String, start : Int32) -> (Int32, Int32)? {
     return None
   }
   guard data_tag_for(tag) is Some(data) else { return None }
-  guard parse_decimal(wire, value, from=value, until=end) is Ok(n) else {
-    return None
-  }
-  guard read_field_span(wire, end + 1, limit, pending=Some((data, n)))
-    is Ok((_, first, last)) else {
-    return None
-  }
-  Some((first, last))
+  recovery_data_span(wire, data, value, end)
 }
 
 ///|
@@ -196,11 +210,14 @@ fn next_capture_start(
       wire[cursor] >= '1' &&
       wire[cursor] <= '9' &&
       aligned_data_span(wire, cursor) is Some((first, last)) {
+      if last == wire.length() {
+        return None
+      }
       if limits.max_message_bytes > 0 &&
         crossing_frame(wire, first, last, limits, blocks) is Some(candidate) {
         return Some(candidate)
       }
-      cursor = last + 1
+      cursor = if wire[last] == '\u{1}' { last + 1 } else { last }
     } else {
       cursor += 1
     }
@@ -270,32 +287,22 @@ fn recovery_offset(
     previous_tag = tag
     cursor = end + 1
     if data_tag_for(tag) is Some(data) {
-      let header = data.to_string() + "="
-      if header.length() > limit - cursor ||
-        wire[cursor:cursor + header.length()].to_owned() != header {
+      guard recovery_data_span(wire, data, value_start, end)
+        is Some((first, payload_end)) else {
         break
       }
-      let n = match
-        parse_decimal(wire, value_start, from=value_start, until=end) {
-        Ok(value) if value > 0 => value
-        _ => break
+      if payload_end == limit {
+        return limit
       }
-      cursor += header.length()
-      // At EOF the entire remainder can still belong to this value. Without
-      // evidence beyond it, reporting a nested message would be speculative.
-      if n >= wire.length() - cursor {
-        return wire.length()
-      }
-      let payload_end = cursor + n
       // A truncated Data value can overlap the start of a real next frame.
       // Only a checksummed frame extending *outside* the declared payload
       // can override its length. A complete embedded frame is never evidence.
-      if crossing_frame(wire, cursor, payload_end, limits, blocks)
+      if crossing_frame(wire, first, payload_end, limits, blocks)
         is Some(candidate) {
         return candidate
       }
       safe_offset = payload_end
-      if safe_offset >= limit || wire[safe_offset] != '\u{1}' {
+      if wire[safe_offset] != '\u{1}' {
         break
       }
       cursor = safe_offset + 1

@@ -160,14 +160,43 @@ test "crossed requests service the peer first and converge after loss on both si
 ///|
 test "invalid ResendRequest ranges cannot trigger either side of recovery" {
   for seq in ["2", "7"] {
-    for (lo, hi) in [("0", "0"), ("3", "2"), ("1", "-1"), ("2", "2147483648")] {
+    for
+      (lo, hi, tag) in [
+        ("0", "0", 7),
+        ("x", "0", 7),
+        ("3", "2", 16),
+        ("1", "-1", 16),
+        ("2", "2147483648", 16),
+      ] {
       let req = @moonfix.message("FIX.4.4", [
         { tag: 35, value: "2", },
         { tag: 34, value: seq, },
         { tag: 7, value: lo, },
         { tag: 16, value: hi, },
       ])
-      assert_true(@moonfix.apply_inbound(live(), req) is Err(_))
+      guard @moonfix.apply_inbound(live(), req) is Err(error) else {
+        fail("accepted an invalid resend range")
+      }
+      assert_true(error.kind is @moonfix.InvalidSessionField)
+      assert_eq(error.tag, tag)
+    }
+  }
+}
+
+///|
+test "an omitted resend bound is missing, not a malformed number" {
+  for seq in ["2", "7"] {
+    for (provided, missing) in [(7, 16), (16, 7)] {
+      let req = @moonfix.message("FIX.4.4", [
+        { tag: 35, value: "2", },
+        { tag: 34, value: seq, },
+        { tag: provided, value: "1", },
+      ])
+      guard @moonfix.apply_inbound(live(), req) is Err(error) else {
+        fail("accepted an incomplete resend range")
+      }
+      assert_true(error.kind is @moonfix.MissingSessionField)
+      assert_eq(error.tag, missing)
     }
   }
 }

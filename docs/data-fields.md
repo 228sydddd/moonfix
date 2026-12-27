@@ -1,4 +1,4 @@
-# MoonFIX 0.2.1：二进制字段与互操作验证
+# MoonFIX 0.2.2：二进制字段与互操作验证
 
 相对 0.1.0，新增 `parse_bytes`、`encode_bytes`、`data_fields` 和 `Field::octets`。修复 SOH 截断、文件与标准输入转码、字典只查首个长度、可选组和多条目组误判、序号上溢以及错误帧内嵌报文误计。编解码器也更严格：空普通值、前导零标签、缺失或重复的 MsgType、不相邻或长度不符的 Data 都会报错。
 
@@ -124,3 +124,7 @@ QuickFIX/J validated MoonFIX output: 5 tag=355 seq=7
 ## 0.2.1：双向补缺与控制消息重放
 
 `recovery_test.mbt` 模拟双方同时丢失消息并交叉请求重发，验证响应顺序、重叠 GapFill 和重放控制消息的状态隔离。`capture_test.mbt` 核对重放登录不改变审计基线。
+
+## 0.2.2：截断负载与重发范围诊断
+
+`boundary_test.mbt` 覆盖空字段后遇到截断的 EncodedText、恰好在负载末尾结束的输入及跨边界的后继消息。`python interop/capture.py` 对 16 对 Length/Data 分别核对文件和标准输入：负载内的完整消息不能被计入，跨出声明范围的真实后继仍可恢复。`recovery_test.mbt` 和 `session_test.mbt` 验证重发请求的错误类型与具体标签。
